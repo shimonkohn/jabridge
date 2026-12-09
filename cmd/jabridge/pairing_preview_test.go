@@ -12,14 +12,15 @@ import (
 )
 
 func TestUnconfirmedLink390PairingStaysDisabled(t *testing.T) {
-	if supportsValidatedPairingReads(0x2e56) || !usesDualModeSearch(&jabra_DeviceInfo{isDongle: true, productID: 0x2e56}) {
-		t.Fatal("untested discovery enabled or known wire mode lost")
+	policy := pairingPolicyFor(&jabra_DeviceInfo{isDongle: true, productID: 0x2e56})
+	if !supportsValidatedPairingReads(0x2e56) || !policy.SearchConnect || !policy.BoundSearch || !usesDualModeSearch(&jabra_DeviceInfo{isDongle: true, productID: 0x2e56}) {
+		t.Fatalf("Link 390 2e56 fresh pairing or dual-mode search lost: %+v", policy)
 	}
-	if supportsExperimentalDongleWrites(0x2e56) || supportsValidatedFactoryReset(0x2e56) {
-		t.Fatal("read-only preview enabled pairing/reset writes")
+	if policy.RememberedWrites || supportsExperimentalDongleWrites(0x2e56) || supportsValidatedFactoryReset(0x2e56) {
+		t.Fatal("Link 390 2e56 fresh pairing enabled remembered/reset writes")
 	}
 	for _, pid := range []uint16{0x2e50, 0x2e51} {
-		if supportsValidatedPairingReads(pid) || supportsExperimentalDongleWrites(pid) || supportsValidatedFactoryReset(pid) {
+		if supportsValidatedPairingReads(pid) || pairingPolicyFor(&jabra_DeviceInfo{isDongle: true, productID: pid}).SearchConnect || supportsExperimentalDongleWrites(pid) || supportsValidatedFactoryReset(pid) {
 			t.Fatal("unrelated Link390 variant gained access")
 		}
 	}
@@ -44,7 +45,7 @@ func TestReadOnlyPairingShortcutsNeverDispatchMutations(t *testing.T) {
 		for _, target := range []struct {
 			pid           uint16
 			searchConnect bool
-		}{{0x2e56, false}, {0x24c9, false}, {0x24c9, true}, {0x2e57, true}} {
+		}{{0x2e56, false}, {0x2e56, true}, {0x24c9, false}, {0x24c9, true}, {0x2e57, true}} {
 			pid := target.pid
 			t.Run(fmt.Sprintf("%s/%04x/%t", test.name, pid, target.searchConnect), func(t *testing.T) {
 				withMenuState(t)
@@ -90,7 +91,7 @@ func TestReadOnlyPairingShortcutsNeverDispatchMutations(t *testing.T) {
 				} else {
 					handleActionKey(test.event, results)
 				}
-				if pid == 0x2e56 || pid == 0x24c9 && (test.screen != screenSearch || !target.searchConnect) {
+				if (pid == 0x2e56 || pid == 0x24c9) && (test.screen != screenSearch || !target.searchConnect) {
 					// Dispatch schedules a UI activity synchronously before its
 					// goroutine. No activity therefore also rules out a late send.
 					if uiBusy() || len(results) != 0 || len(requests) != 0 {

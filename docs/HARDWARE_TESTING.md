@@ -18,10 +18,13 @@ Software checks and recovery simulations do not qualify spoken language,
 audible EQ or settings persistence. See TEST_EVOLVE3_CONTROLS.md and
 TEST_VOICE_LANGUAGE.md for optional device tests.
 
-Link 390 PID 2e56 list and search are off in 1.5.0 because their physical
-checks were not reported. Pairing writes and every Link 390 reset remain disabled. Its earlier firmware
-install/readback, sound, microphone and reconnect test passed according to
-the tester; that does not qualify fresh pairing or the new controls.
+Link 390 PID `2e56` list, dual mode search, and fresh pairing are now enabled by
+default after a reported pairing test; see
+[Link 390 2e56 pairing](#link-390-2e56-pairing). Remembered device writes,
+dongle settings writes, and every Link 390 reset remain disabled. Its earlier
+firmware install/readback, sound, microphone, and reconnect test passed
+according to the tester; that does not qualify remembered device writes or the
+new controls.
 
 On 2026-10-27 [@ggzengel reported](https://github.com/Watchdog0x/jabridge/pull/55#issuecomment-6436666392)
 correct sleep-timer labels on Evolve3 65 (PID 2549, firmware 1.0.1) through Link
@@ -47,24 +50,118 @@ This report covers one setup; it does not establish reset, remembered-device
 changes, settings writes, reconnect behaviour or support for every headset.
 Those other writes remain disabled. See the [pairing guide](TEST_LINK380C.md).
 
+## Link 390 2e56 pairing
+
+Issue [#59](https://github.com/Watchdog0x/jabridge/issues/59) originally
+reported Link 390 (`0b0e:2e56`, variant `04-10`, firmware `3.0.0`) on NixOS with
+Evolve2 Buds. The service, HID access, firmware reads, and read only dongle
+queries worked while Jabridge blocked pairing.
+
+On December 7, 2026, [@jumpingmushroom reported successful pairing](https://github.com/Watchdog0x/jabridge/issues/59#issuecomment-7476505828)
+using the Jabridge 1.8.0 preview on Arch Linux with the standalone binary:
+
+| Device | USB ID | Variant | Firmware |
+| --- | --- | --- | --- |
+| Link 390 | `0b0e:2e56` | `04-10` | `3.0.0` |
+| Evolve2 85 through the dongle | `0b0e:24b9` | Not reported | `1.5.7` |
+
+**Find headset** paired the Evolve2 85. After switching back to the normal
+service, `jabridge status` showed the headset connected through the dongle and
+battery readings worked. The report did not record whether the headset appeared
+as Bluetooth Classic or Bluetooth LE.
+
+Pairing list reads, dual mode search, and fresh pairing are now enabled by
+default for `0b0e:2e56` without the old service start option. This report covers
+one setup and does not establish audio or microphone quality, power cycle
+reconnect, remembered device changes (connect, disconnect, or forget), dongle
+settings writes, factory reset, or support for every headset. Remembered device
+writes, dongle settings writes, and factory reset remain disabled for this USB
+ID. See the [Link 390 2e56 pairing guide](TEST_LINK390_2E56.md).
+
 ## Tested devices
 
 Testing a device does not mean every feature or firmware update has been tested.
 
 | Device |
 | --- |
+| [Jabra Link 370 (`0b0e:245e`)](#jabra-link-370-evolve-75-and-evolve2-65-flex-test) |
+| [Jabra Link 380c (`0b0e:24c9`)](#jabra-link-370-evolve-75-and-evolve2-65-flex-test) |
 | [Jabra Link 380](#link-380-with-evolve2-65) |
 | [Jabra Link 390](#link-390-pairing-and-dongle-write-test) |
+| [Jabra Link 390 (`0b0e:2e56`, with Evolve2 85)](#link-390-2e56-pairing) |
 | [Jabra Evolve2 55 (through Link 390)](#link-390-pairing-and-dongle-write-test) |
 | [Jabra Evolve2 65 (through Link 380)](#link-380-with-evolve2-65) |
+| [Jabra Evolve2 65 Flex (Link dongles, USB, Bluetooth)](#jabra-link-370-evolve-75-and-evolve2-65-flex-test) |
+| [Jabra Evolve 75 (Link dongles, USB, Bluetooth)](#jabra-link-370-evolve-75-and-evolve2-65-flex-test) |
 | [Jabra Evolve2 85](#evolve2-85-noise-control-test) |
 | Jabra Evolve3 85 |
 | Jabra Speak 510 |
 | [Jabra Speak2 75 (direct USB)](#speak2-75-usb-test) |
 | Jabra Engage 50 II and Link Call Control |
+| [Jabra Engage 75 SE (direct USB and docked headset)](#engage-75-se-usb-test) |
 
 Tested another device? [Open an issue](https://github.com/Watchdog0x/jabridge/issues/new)
 with its name, what worked and your debug report so we can add it to this list.
+
+## Jabra Link 370, Evolve 75 and Evolve2 65 Flex test
+
+On 2026-12-09, [@tiagoslucas reported](https://github.com/Watchdog0x/jabridge/pull/77)
+local hardware test results on a Link 370 (`0b0e:245e`, variant `04-0A`,
+firmware `1.87.0`) and a Link 380c (`0b0e:24c9`, variant `04-0C`, firmware
+`1.16.0`) with an Evolve2 65 Flex (`0b0e:2517`, variant `01-82`, firmware
+`1.4.8`) and an Evolve 75 (`0b0e:2465`, variant `01-3D`, firmware `2.38.0`).
+
+Through the Link 370, pairing list reads, headset search, fresh pairing, and
+remembered device connect and disconnect worked with both headsets, including
+switching the connected headset in both directions. The connected headset
+appeared as its own device row with its battery level, and the auto pairing
+setting accepted writes with readback. Through the Link 380c, pairing list
+reads, headset search, and fresh pairing with both headsets worked. The
+connected headset did not appear as a separate device row with battery on that
+dongle, and after one pairing attempt whose completion could not be read back,
+the dongle stopped returning search results until it was unplugged and
+replugged.
+
+Over direct USB, both headsets were detected with battery, variant, and
+firmware; their headset settings read back and a setting write read back;
+button fields were mapped; and their USB audio devices showed output and
+microphone sound controls. The Flex enumerates for control and charging
+without an audio interface while powered off (USB ID `2518` instead of
+`2517`), and the Evolve 75 needs a data USB cable to enumerate at all.
+
+Paired directly with the computer's Bluetooth without a dongle, both headsets
+appeared in the sound controls with output and microphone and readable volumes.
+Those controls stay read only because the device identity cannot be verified
+over plain Bluetooth; headset settings and firmware need USB or a Jabra Link.
+
+Not tested in that report: forgetting remembered devices, factory reset, dongle
+settings writes other than auto pairing on the Link 370, text setting writes,
+physical button presses during calls, firmware updates, audio quality, and
+reconnect behaviour across power cycles.
+
+## Engage 75 SE USB test
+
+On 2026-12-06, [@njsecuro reported](https://github.com/Watchdog0x/jabridge/issues/71#issuecomment-7464950098)
+this setup working with Jabridge 1.8.0 on openSUSE Leap 16.0 (kernel 6.12,
+headset docked in the base):
+
+| Device | USB ID | Variant | Firmware |
+| --- | --- | --- | --- |
+| Engage 75 SE Stereo base | `0b0e:1142` | `01-48` | `5.20.1` |
+| Engage 75 SE headset through the base | `0b0e:1149` | `01-48` | `5.19.3` |
+
+Direct USB discovery talked to base address `1` and resolved variant `01-48`.
+Battery reads worked on both `1142` and `1149` (`98%`, not charging), and
+address `4` reads on `1149` returned firmware `5.19.3` and `reverse-stereo`
+`Off` without reconnect drops. All 15 built in settings and 51 published
+property definition settings read back cleanly and matched a Jabra Direct USB
+capture; `idleScreenText` stayed excluded by design. Setting `sidetone` to
+`Off` succeeded and read back `Off`.
+
+Other setting writes, settings persistence across power cycles, undocked
+behavior, physical buttons, audio and microphone quality, and firmware updates
+were not checked in this test. Display address `3` rejects product ID (`0x11`)
+and serial (`0x01`), so DECT firmware installation remains blocked (#62).
 
 ## Link 380 with Evolve2 65
 
@@ -158,8 +255,9 @@ and dedicated-call writes, and firmware updates. Bluetooth radio and softphone
 integration remain read-only on the reported 1.3.0 profile. The separate 3.2.0
 model-backed settings below have software tests but no physical write report. The other
 Link 390 USB IDs `0b0e:2e50` and `0b0e:2e51` remain outside the pairing
-allowlist. ID `0b0e:2e56` list, search, pairing and remembered-device writes remain
-disabled in this release.
+allowlist. ID `0b0e:2e56` enables list reads, dual mode search, and fresh
+pairing by default ([guide](TEST_LINK390_2E56.md)), while remembered device
+writes, dongle settings writes, and factory reset remain disabled.
 
 ### Experimental Link 390 firmware package
 

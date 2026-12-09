@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 )
 
 // Bind every SPI operation to the same open base connection as the HEX peers.
@@ -35,21 +36,33 @@ func (s boundSitelSPI) write(ctx context.Context, address uint16, words []uint16
 }
 
 func transferDECTPrepared(ctx context.Context, image sitelDECTPrepared, progress func(byte, int, int)) error {
-	return transferSitelImage(ctx, image.Peer, image.Image, image.Info, func(done, total int) {
+	if err := transferSitelImage(ctx, image.Peer, image.Image, image.Info, func(done, total int) {
 		if progress != nil {
 			progress(image.Image.Target, done, total)
 		}
-	})
+	}); err != nil {
+		return fmt.Errorf("transfer target %d (%s): %w", image.Image.Target, dectComponentLabel(image.Image.Target), err)
+	}
+	return nil
 }
 
 func transferEngage75Components(ctx context.Context, backend sitelDECTBackend, connection *sitelDECTConnection, archive *sitelDECTArchive, prepared []sitelDECTPrepared, state *firmwareRecoveryState, save func() error, progress func(byte, int, int)) error {
+	return transferEngage75ComponentsWithCheck(ctx, backend, connection, archive, prepared, state, save, nil, progress)
+}
+
+func transferEngage75ComponentsWithCheck(ctx context.Context, backend sitelDECTBackend, connection *sitelDECTConnection, archive *sitelDECTArchive, prepared []sitelDECTPrepared, state *firmwareRecoveryState, save func() error, stageCheck func(context.Context) error, progress func(byte, int, int)) error {
 	radioRevision, settingsVerified, err := engage75RadioFields(state)
 	if err != nil {
 		return err
 	}
+	if stageCheck != nil {
+		if err := stageCheck(ctx); err != nil {
+			return err
+		}
+	}
 	spi, err := newSitelSPI(connection.Root, 23, 0)
 	if err != nil {
-		return err
+		return fmt.Errorf("open Engage 75 radio SPI (target 23): %w", err)
 	}
 	slow := boundSitelSPI{words: spi, validate: connection.Validate}
 	fast := boundSitelSPI{words: spi.fastAccess(), validate: connection.Validate}
@@ -57,7 +70,7 @@ func transferEngage75Components(ctx context.Context, backend sitelDECTBackend, c
 	// does not depend on the old radio application or its mailbox surviving.
 	chip, revision, err := identifySitelInternalChip(ctx, slow)
 	if err != nil {
-		return err
+		return fmt.Errorf("identify Engage 75 radio chip (target 23): %w", err)
 	}
 	if *radioRevision != 0 && *radioRevision != revision {
 		return errors.New("engage 75 radio changed during recovery")
@@ -65,13 +78,18 @@ func transferEngage75Components(ctx context.Context, backend sitelDECTBackend, c
 	*radioRevision = revision
 	*settingsVerified = false
 	if err := save(); err != nil {
-		return err
+		return fmt.Errorf("save Engage 75 radio revision checkpoint (target 23): %w", err)
 	}
 	byTarget := make(map[byte]sitelDECTPrepared, len(prepared))
 	for _, image := range prepared {
 		byTarget[image.Image.Target] = image
 	}
 	for _, target := range engage75TargetOrder {
+		if stageCheck != nil {
+			if err := stageCheck(ctx); err != nil {
+				return err
+			}
+		}
 		stageProgress := func(done, total int) {
 			if progress != nil {
 				progress(target, done, total)
@@ -81,33 +99,56 @@ func transferEngage75Components(ctx context.Context, backend sitelDECTBackend, c
 		case 23:
 			flash, err := prepareSitelInternalFlash(ctx, slow, fast, backend.sleep)
 			if err != nil {
-				return err
+				return fmt.Errorf("prepare Engage 75 radio flash (target 23, chip %s): %w", chip, err)
 			}
 			if flash.chip != chip || flash.revision != revision {
 				return errors.New("engage 75 radio identity changed before flashing")
 			}
 			if err := flash.transfer(ctx, archive.Engage75.Radio[chip], func(uint16) error { return save() }, stageProgress); err != nil {
-				return err
+				return fmt.Errorf("transfer Engage 75 radio flash (target 23, chip %s): %w", chip, err)
 			}
 			if err := flash.bootApplication(ctx); err != nil {
-				return err
+				return fmt.Errorf("boot Engage 75 radio application (target 23, chip %s): %w", chip, err)
 			}
 		case 24:
 			mailbox, err := discoverSitelBCCMD(ctx, slow, 24)
 			if err != nil {
-				return err
+				return fmt.Errorf("discover Engage 75 radio settings mailbox (target 24, chip %s): %w", chip, err)
 			}
 			if mailbox.chip != chip || mailbox.revision != revision {
 				return errors.New("engage 75 settings mailbox belongs to a different chip")
 			}
-			mailbox.sleep = backend.sleep
-			if err := applySitelPSR(ctx, mailbox, chip, archive.Engage75.Settings[chip], func(int) error { return save() }, stageProgress); err != nil {
-				return err
+			// Jabra's updater restarts the radio once more after finding the
+			// settings mailbox and waits 2 s before the first settings write;
+			// confirm the symbol table is ready again before writing settings.
+			xap, err := newSitelXAP(mailbox, nil)
+			if err != nil {
+				return fmt.Errorf("open Engage 75 radio processor before settings (target 24, chip %s): %w", chip, err)
+			}
+			if err := xap.reset(ctx); err != nil {
+				return fmt.Errorf("restart Engage 75 radio before settings (target 24, chip %s): %w", chip, err)
+			}
+			if err := xap.resume(ctx); err != nil {
+				return fmt.Errorf("resume Engage 75 radio before settings (target 24, chip %s): %w", chip, err)
+			}
+			if err := backend.sleep(ctx, 2*time.Second); err != nil {
+				return fmt.Errorf("wait for Engage 75 radio before settings (target 24, chip %s): %w", chip, err)
+			}
+			reopened, err := discoverSitelBCCMD(ctx, slow, 24)
+			if err != nil {
+				return fmt.Errorf("reopen Engage 75 radio settings mailbox (target 24, chip %s): %w", chip, err)
+			}
+			if reopened.chip != chip || reopened.revision != revision || reopened.icb != mailbox.icb || reopened.kick != mailbox.kick {
+				return errors.New("engage 75 settings mailbox changed after radio restart")
+			}
+			reopened.sleep = backend.sleep
+			if err := applySitelPSR(ctx, reopened, chip, archive.Engage75.Settings[chip], func(int) error { return save() }, stageProgress); err != nil {
+				return fmt.Errorf("apply Engage 75 radio settings (target 24, chip %s): %w", chip, err)
 			}
 			*settingsVerified = true
 			if err := save(); err != nil {
 				*settingsVerified = false
-				return err
+				return fmt.Errorf("save Engage 75 radio settings checkpoint (target 24, chip %s): %w", chip, err)
 			}
 		default:
 			image, ok := byTarget[target]

@@ -108,10 +108,10 @@ func (s *sitelSPI) exchange(ctx context.Context, opcode byte, address uint16, co
 		return nil, err
 	}
 	r := s.requester
-	r.sequence++
-	if r.sequence == 0 {
-		r.sequence++
+	if r == nil || r.link == nil {
+		return nil, errors.New("missing Sitel SPI connection")
 	}
+	r.sequence = r.link.nextFWUSequence()
 	packet := make([]byte, 10+2*len(words))
 	packet[0], packet[2], packet[3], packet[4], packet[5] = s.address, r.sequence, 0x40, 15, opcode
 	if words != nil {
@@ -132,7 +132,9 @@ func (s *sitelSPI) exchange(ctx context.Context, opcode byte, address uint16, co
 		if err != nil {
 			return nil, err
 		}
-		if len(reply) < 6 || reply[0] != 0 || reply[1] != s.address || reply[2] != r.sequence && reply[2] != 0 || reply[3]&0xc0 != 0xc0 {
+		// A write ACK can be five bytes, [dest][src][seq][c5][ff]: the Engage
+		// 75 base's update loader sends that form. Reads need class and op.
+		if len(reply) < 5 || reply[0] != 0 || reply[1] != s.address || reply[2] != r.sequence && reply[2] != 0 || reply[3]&0xc0 != 0xc0 {
 			continue
 		}
 		if reply[4] == 0xfe {
@@ -142,8 +144,11 @@ func (s *sitelSPI) exchange(ctx context.Context, opcode byte, address uint16, co
 			if reply[4] != 0xff {
 				continue
 			}
-			// Native SPI write calls consume the six-byte ACK header. The
-			// request sequence, addresses and HP ordering bind that ACK.
+			if n := int(reply[3] & 0x3f); (n != 0 && n != len(reply)) || (n == 0 && len(reply) != 5 && len(reply) != 6) {
+				continue
+			}
+			// Native SPI write calls consume the ACK header. The request
+			// sequence, addresses and HP ordering bind that ACK.
 			return nil, nil
 		}
 		legacyOpcode := opcode
@@ -153,7 +158,7 @@ func (s *sitelSPI) exchange(ctx context.Context, opcode byte, address uint16, co
 		case 0x14:
 			legacyOpcode = 0x0d
 		}
-		if reply[4] != 15 || reply[5] != opcode && reply[5] != legacyOpcode {
+		if len(reply) < 6 || reply[4] != 15 || reply[5] != opcode && reply[5] != legacyOpcode {
 			continue
 		}
 		if len(reply) != 8+count*2 || int(binary.LittleEndian.Uint16(reply[6:8])) != count*2 {

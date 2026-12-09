@@ -14,11 +14,26 @@ type sitelLink struct {
 	io                               csrStageIO
 	in, out                          sitelHIDLayout
 	txFragment, txMessage, rxMessage byte
+	fwuSequence                      byte
 	rx                               sitelHIDAssembler
 	queued                           [][]byte
 	ready                            bool
 	timeout                          time.Duration
 	lastWriteComplete                bool
+	// vendorDECT follows Jabra's updater for Engage 75 sessions: tolerate a
+	// peer that does not echo txMessage in HP ACKs while still rejecting stale
+	// retransmit ACKs once the peer proves it echoes distinct txMessage values.
+	vendorDECT     bool
+	matchedZeroAck bool
+	txSeqMatched   bool
+}
+
+func (l *sitelLink) nextFWUSequence() byte {
+	l.fwuSequence++
+	if l.fwuSequence == 0 {
+		l.fwuSequence++
+	}
+	return l.fwuSequence
 }
 
 func (l *sitelLink) control(ctx context.Context, kind, value byte) error {
@@ -48,7 +63,10 @@ func (l *sitelLink) start(ctx context.Context) error {
 	l.txMessage = 0
 	l.rxMessage = 0
 	l.txFragment = 0
-	l.rx = sitelHIDAssembler{layout: l.in}
+	l.fwuSequence = 0
+	l.matchedZeroAck = false
+	l.txSeqMatched = false
+	l.rx = sitelHIDAssembler{layout: l.in, vendorDECT: l.vendorDECT}
 	for attempt := 0; attempt < 5; attempt++ {
 		if err := l.control(ctx, 1, 0); err != nil {
 			return err
@@ -95,53 +113,69 @@ func (l *sitelLink) start(ctx context.Context) error {
 // pump consumes one frame and returns a link acknowledgement, if any. Input
 // messages are acknowledged immediately and kept in a bounded queue for the
 // request layer, including replies received before our outgoing link ACK.
-func (l *sitelLink) pump(ctx context.Context) (ack byte, isAck bool, err error) {
+// idleTimeout is true only when reading before any partial frame timed out,
+// leaving HP link state intact for callers that retry bounded polls.
+func (l *sitelLink) pump(ctx context.Context) (ack byte, isAck bool, idleTimeout bool, err error) {
 	raw, err := l.io.Read(ctx)
 	if err != nil {
-		return 0, false, err
+		return 0, false, !l.rx.active && errors.Is(err, context.DeadlineExceeded), err
 	}
 	if len(raw) != l.in.ReportBytes || raw[0] != l.in.ReportID {
-		return 0, false, errors.New("invalid Sitel input report")
+		return 0, false, false, errors.New("invalid Sitel input report")
 	}
 	if bytes.Equal(raw, l.rx.lastFragment) {
-		return 0, false, nil
+		return 0, false, false, nil
 	}
 	kind := raw[1] >> 4
 	if kind <= 1 {
 		l.ready = false
-		return 0, false, errors.New("sitel link reset during update")
+		return 0, false, false, errors.New("sitel link reset during update")
 	}
 	if raw[1]&15 != l.rx.nextFragment {
-		return 0, false, errors.New("sitel link fragment sequence mismatch")
+		return 0, false, false, errors.New("sitel link fragment sequence mismatch")
 	}
 	if kind == 2 || kind == 5 {
 		l.rx.nextFragment = (raw[1] + 1) & 15
 		l.rx.lastFragment = append(l.rx.lastFragment[:0], raw...)
-		return raw[2], kind == 5, nil
+		return raw[2], kind == 5, false, nil
 	}
 	message, err := l.rx.Push(raw)
 	if err != nil {
-		return 0, false, err
+		return 0, false, false, err
 	}
-	if !message.Complete {
-		return 0, false, nil
-	}
-	if message.Sequence != l.rxMessage && message.Sequence != l.rxMessage-1 {
-		return 0, false, errors.New("sitel message sequence mismatch")
-	}
-	if err := l.control(ctx, 5, message.Sequence); err != nil {
-		return 0, false, err
-	}
-	if message.Sequence == l.rxMessage {
+	if l.vendorDECT && message.Dropped && message.DroppedSequence == l.rxMessage && message.NextSequence == l.rxMessage+1 {
 		l.rxMessage++
-		if len(message.Payload) > 0 {
-			if len(l.queued) >= 32 {
-				return 0, false, errors.New("sitel reply queue overflow")
+	}
+	deliver := func(msg sitelHIDMessage) error {
+		if !msg.Complete {
+			return nil
+		}
+		if msg.Sequence != l.rxMessage && msg.Sequence != l.rxMessage-1 {
+			return errors.New("sitel message sequence mismatch")
+		}
+		if err := l.control(ctx, 5, msg.Sequence); err != nil {
+			return err
+		}
+		if msg.Sequence == l.rxMessage {
+			l.rxMessage++
+			if len(msg.Payload) > 0 {
+				if len(l.queued) >= 32 {
+					return errors.New("sitel reply queue overflow")
+				}
+				l.queued = append(l.queued, msg.Payload)
 			}
-			l.queued = append(l.queued, message.Payload)
+		}
+		return nil
+	}
+	if message.Truncated != nil {
+		if err := deliver(*message.Truncated); err != nil {
+			return 0, false, false, err
 		}
 	}
-	return 0, false, nil
+	if err := deliver(message); err != nil {
+		return 0, false, false, err
+	}
+	return 0, false, false, nil
 }
 
 func (l *sitelLink) send(ctx context.Context, message []byte) error {
@@ -164,7 +198,7 @@ func (l *sitelLink) send(ctx context.Context, message []byte) error {
 		l.lastWriteComplete = true
 		wait, cancel := context.WithTimeout(ctx, l.timeout)
 		for {
-			ack, ok, err := l.pump(wait)
+			ack, ok, _, err := l.pump(wait)
 			if err != nil {
 				cancel()
 				if ctx.Err() != nil {
@@ -177,10 +211,22 @@ func (l *sitelLink) send(ctx context.Context, message []byte) error {
 				l.ready = false
 				return err
 			}
-			if ok && ack == l.txMessage {
-				l.txMessage++
-				cancel()
-				return nil
+			if ok {
+				if ack == l.txMessage {
+					if l.txMessage == 0 {
+						l.matchedZeroAck = true
+					} else if l.matchedZeroAck {
+						l.txSeqMatched = true
+					}
+					l.txMessage++
+					cancel()
+					return nil
+				}
+				if l.vendorDECT && !l.txSeqMatched {
+					l.txMessage++
+					cancel()
+					return nil
+				}
 			}
 		}
 	}
@@ -198,8 +244,10 @@ func (l *sitelLink) receive(ctx context.Context) ([]byte, error) {
 		if !l.ready {
 			return nil, errors.New("sitel link closed")
 		}
-		if _, _, err := l.pump(ctx); err != nil {
-			l.ready = false
+		if _, _, idleTimeout, err := l.pump(ctx); err != nil {
+			if !idleTimeout {
+				l.ready = false
+			}
 			return nil, err
 		}
 	}
@@ -213,13 +261,10 @@ type sitelRequester struct {
 }
 
 func (s *sitelRequester) request(ctx context.Context, opcode byte, payload []byte) ([]byte, error) {
-	if s.address == 0 || s.timeout <= 0 || len(payload) > 1024 {
+	if s.link == nil || s.address == 0 || s.timeout <= 0 || len(payload) > 1024 {
 		return nil, errors.New("invalid Sitel request")
 	}
-	s.sequence++
-	if s.sequence == 0 {
-		s.sequence++
-	}
+	s.sequence = s.link.nextFWUSequence()
 	// Variable block requests have a fixed minimum GNP length; the HP envelope
 	// carries their complete size, which can exceed GNP's six-bit length field.
 	length := 6 + len(payload)
@@ -241,15 +286,16 @@ func (s *sitelRequester) request(ctx context.Context, opcode byte, payload []byt
 		if err != nil {
 			return nil, err
 		}
-		// Some Sitel bootloaders return ID zero. Only one FWU request is in
-		// flight, and HP enforces ordered, deduplicated messages underneath it.
-		if len(reply) < 6 || reply[0] != 0 || reply[1] != s.address || (reply[2] != s.sequence && reply[2] != 0) || reply[3]&0xc0 != 0xc0 {
+		// Some Sitel bootloaders return ID zero or 5-byte NAKs ([00 addr seq c5 fe]).
+		// Only one FWU request is in flight, and HP enforces ordered, deduplicated
+		// messages underneath it.
+		if len(reply) < 5 || reply[0] != 0 || reply[1] != s.address || (reply[2] != s.sequence && reply[2] != 0) || reply[3]&0xc0 != 0xc0 {
 			continue
 		}
 		if reply[4] == 0xfe {
 			return nil, &sitelFWURejected{opcode: opcode}
 		}
-		if reply[4] != 15 || reply[5] != opcode {
+		if len(reply) < 6 || reply[4] != 15 || reply[5] != opcode {
 			continue
 		}
 		if n := int(reply[3] & 63); n < 6 || n > len(reply) || opcode != 1 && n != len(reply) {

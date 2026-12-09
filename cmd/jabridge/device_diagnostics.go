@@ -118,6 +118,9 @@ func (j *jabraAPIBridge) DiagnoseDevice(id uint16) ([]ipc.DiagnosticCheck, error
 		}
 	}
 	checks = append(checks, diagnoseSettings(device, capabilities, ready)...)
+	if check, ok := diagnoseBaseClock(device, capabilities, ready); ok {
+		checks = append(checks, check)
+	}
 	if headsetvolume.KnownModel(device.productID) && device.deviceConnection == deviceConnectionType_USB {
 		if !headsetvolume.Supported(device.productID, device.firmwareVersion) {
 			add("headset volume", "UNAVAILABLE", "This direct volume path requires firmware 1.11.0.")
@@ -208,10 +211,13 @@ func diagnoseSettings(device *jabra_DeviceInfo, capabilities *modelcatalog.Capab
 		default:
 			value, err := read()
 			if err != nil {
-				failures[role]++
+				if !isGNPNAKError(err) {
+					failures[role]++
+				}
 				check.State = "FAIL"
 				check.Detail = protocolDiagnosticError(err)
 			} else {
+				failures[role] = 0
 				check.State = "PASS"
 				check.Detail = value + " (current device read; no write sent by this report)"
 			}
@@ -228,9 +234,6 @@ func diagnoseSettings(device *jabra_DeviceInfo, capabilities *modelcatalog.Capab
 	}
 	for _, definition := range choiceSettingDefinitions(scope) {
 		if definition.DongleExactProfile {
-			if !matchingDongleSettingModel(device, capabilities) {
-				continue
-			}
 			if _, supported := firstCatalogProperty(capabilities, definition.CatalogProperties); !supported {
 				continue
 			}
@@ -273,24 +276,74 @@ func diagnoseSettings(device *jabra_DeviceInfo, capabilities *modelcatalog.Capab
 			annotateSettingQuery(checks, definition.Key, device, definition.Destination, definition.Class, definition.Op)
 		}
 	}
-	// Catalog properties without a hand-written row, read through Jabra's
-	// property definitions. Read-only; the read proves the definition answers,
-	// not that any write works.
-	for _, candidate := range definitionCandidates(device, scope, capabilities) {
-		run(candidate.key, 0, []string{candidate.name}, false, func() (string, error) {
-			value, err := propdefs.Read(propdefs.QuerierFunc(definitionDeviceQuery(device)), candidate.property)
-			if err != nil {
-				return "", err
-			}
-			row, ok := definitionSettingRow(device, scope, candidate.key, candidate.property, candidate.catalog, capabilities, value)
-			if !ok {
-				return "", errors.New("value kind is not presented")
-			}
-			return row.valueName() + "; read through published property definition", nil
-		})
-		if first, ok := propdefs.FirstQuery(candidate.property); ok {
-			annotateSettingQuery(checks, candidate.key, device, 0, first.Class, first.Op)
+	// Catalog properties without a hand-written row, plus the safe read-only
+	// discovery probe for direct USB Video devices with an empty public catalog,
+	// read through Jabra's property definitions (including multi-address 1..4
+	// and video class 0x26). Read-only; no write is ever sent by diagnostics.
+	addressedQuery := propdefs.AddressedQuerierFunc(definitionDeviceAddressQuery(device))
+	for _, candidate := range definitionCandidatesAll(device, scope, capabilities) {
+		first, ok := propdefs.FirstQuery(candidate.property)
+		if !ok || seen[candidate.key] {
+			continue
 		}
+		if !candidate.probed {
+			if _, supported := firstCatalogProperty(capabilities, []string{candidate.name}); capabilities != nil && !device.isDongle && !supported {
+				continue
+			}
+			covered[candidate.name] = true
+		}
+		seen[candidate.key] = true
+		check := ipc.DiagnosticCheck{Feature: "setting " + candidate.key}
+		role := settingPartRole(device, candidate.key, first.Address)
+		partReady := ready
+		if role != "" {
+			_, partReady = findControlPart(device, role)
+		}
+		switch {
+		case !partReady:
+			check.State = "BLOCKED"
+			check.Detail = "Management endpoint unavailable."
+		case failures[role] >= 3 || time.Now().After(deadline):
+			check.State = "NOT TESTED"
+			check.Detail = "Stopped after repeated read failures or the read-time budget."
+		default:
+			value, err := propdefs.Read(addressedQuery, candidate.property)
+			if err != nil {
+				if !isGNPNAKError(err) {
+					failures[role]++
+				}
+				check.State = "FAIL"
+				check.Detail = protocolDiagnosticError(err)
+			} else {
+				failures[role] = 0
+				row, ok := definitionSettingRowForCandidate(device, scope, candidate, capabilities, value)
+				if !ok {
+					check.State = "FAIL"
+					check.Detail = protocolDiagnosticError(errors.New("value kind is not presented"))
+				} else {
+					check.State = "PASS"
+					access := "read-only"
+					if row.editable() {
+						if row.needsConfigMode() {
+							access = "editable, config-mode"
+						} else {
+							access = "editable"
+						}
+					}
+					suffix := fmt.Sprintf("; propdefs (%s)", access)
+					if candidate.probed {
+						suffix = fmt.Sprintf("; discovered camera probe (%s)", access)
+					}
+					displayValue := row.valueName()
+					if candidate.property.Kind() == propdefs.KindString || (row.Text != nil && !row.Text.Definition.Numeric) {
+						displayValue = "text read; value omitted for privacy"
+					}
+					check.Detail = displayValue + suffix + " (current device read; no write sent by this report)"
+				}
+			}
+		}
+		checks = append(checks, check)
+		annotateSettingQuery(checks, candidate.key, device, first.Address, first.Class, first.Op)
 	}
 	checks = append(checks, catalogCoverageChecks(capabilities, covered)...)
 	return checks
@@ -335,12 +388,35 @@ func catalogCoverageChecks(capabilities *modelcatalog.Capabilities, covered map[
 	var checks []ipc.DiagnosticCheck
 	for _, key := range keys {
 		state := "NOT COVERED"
+		detail := catalogPropertyDetail(capabilities.Properties[key])
 		if covered[key] {
 			state = "INFO"
+		} else if reason := catalogUncoveredReason(key); reason != "" {
+			detail += "; reason=" + reason
 		}
-		checks = append(checks, ipc.DiagnosticCheck{Feature: "catalog property " + key, State: state, Detail: catalogPropertyDetail(capabilities.Properties[key])})
+		checks = append(checks, ipc.DiagnosticCheck{Feature: "catalog property " + key, State: state, Detail: detail})
 	}
 	return checks
+}
+
+func catalogUncoveredReason(name string) string {
+	if propdefs.Sensitive(name) {
+		return "sensitive property omitted for privacy"
+	}
+	def, ok := propdefs.Lookup(name)
+	if !ok {
+		return "no published property definition"
+	}
+	if len(def.Read) == 0 {
+		return "no read operation"
+	}
+	if def.Kind() == propdefs.KindOther {
+		return "complex value kind not yet mapped"
+	}
+	if propdefs.Eligible(def) != nil {
+		return "read transport unsupported"
+	}
+	return "not active on this device scope"
 }
 
 func catalogPropertyDetail(property modelcatalog.Property) string {
@@ -370,8 +446,10 @@ func pairingAccessCheck(device *jabra_DeviceInfo) (ipc.DiagnosticCheck, bool) {
 	policy := pairingPolicyFor(device)
 	detail := "Pairing is not enabled for this USB ID. Policy check only; no device query sent."
 	switch {
-	case device.productID == 0x2e56 && !policy.Reads && !policy.SearchConnect:
-		detail = "Pairing list, Find headset and connect are off for USB ID 2e56 by release policy until this ID is confirmed on hardware. This is not a dongle, access or service fault, and no opt-in exists. Policy check only; no device query sent."
+	case device.productID == 0x245e:
+		detail = "Pairing list, Find headset, fresh pairing and remembered-device connect/disconnect are enabled for USB ID 245e after a hardware report. Forgetting remembered devices stays off. Policy check only; no device query sent."
+	case device.productID == 0x2e56:
+		detail = "Pairing list, Find headset and fresh pairing are enabled for USB ID 2e56 after a reported successful pairing. Remembered-device changes stay off. Policy check only; no device query sent."
 	case device.productID == 0x24c9:
 		detail = "Pairing list, search and fresh pairing are enabled for this USB ID after a reported successful pairing. Remembered-device changes stay off. Policy check only; no device query sent."
 	case policy.Reads && policy.SearchConnect:

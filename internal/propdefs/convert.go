@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"strings"
 	"unicode/utf8"
 )
 
@@ -91,10 +92,19 @@ func (c *ByteConverter) UnmarshalJSON(data []byte) error {
 func (c ByteConverter) supported() error {
 	switch c.Kind {
 	case "number":
+		if c.Number == nil {
+			return errors.New("number converter missing configuration")
+		}
 		if c.Number.SizeByte < 1 || c.Number.SizeByte > 8 {
 			return fmt.Errorf("number of %d bytes", c.Number.SizeByte)
 		}
 	case "string":
+		if c.String == nil {
+			return errors.New("string converter missing configuration")
+		}
+		if c.String.Encoding != "ascii" && c.String.Encoding != "utf-8" {
+			return fmt.Errorf("string encoding %q", c.String.Encoding)
+		}
 	case "jsonObject":
 		for _, field := range c.Object {
 			if err := field.Convert.supported(); err != nil {
@@ -102,6 +112,12 @@ func (c ByteConverter) supported() error {
 			}
 		}
 	case "list":
+		if c.List == nil {
+			return errors.New("list converter missing configuration")
+		}
+		if c.List.FixedLength != nil && *c.List.FixedLength < 0 {
+			return fmt.Errorf("negative fixed list length %d", *c.List.FixedLength)
+		}
 		return c.List.Convert.supported()
 	case "skip":
 		if c.Skip < 1 {
@@ -113,10 +129,32 @@ func (c ByteConverter) supported() error {
 	return nil
 }
 
+func (c ByteConverter) supportedForEncode() error {
+	if err := c.supported(); err != nil {
+		return err
+	}
+	switch c.Kind {
+	case "skip":
+		return errors.New("skip converter cannot encode")
+	case "jsonObject":
+		for _, field := range c.Object {
+			if err := field.Convert.supportedForEncode(); err != nil {
+				return err
+			}
+		}
+	case "list":
+		return c.List.Convert.supportedForEncode()
+	}
+	return nil
+}
+
 // decode consumes bytes from data and returns the value and the remainder.
 func (c ByteConverter) decode(data []byte) (any, []byte, error) {
 	switch c.Kind {
 	case "number":
+		if c.Number == nil || c.Number.SizeByte < 1 || c.Number.SizeByte > 8 {
+			return nil, nil, fmt.Errorf("%w: invalid number converter", ErrUnsupported)
+		}
 		size := c.Number.SizeByte
 		if len(data) < size {
 			return nil, nil, fmt.Errorf("%w: %d bytes left for a %d-byte number", ErrValue, len(data), size)
@@ -134,6 +172,12 @@ func (c ByteConverter) decode(data []byte) (any, []byte, error) {
 		}
 		return int64(raw), data[size:], nil
 	case "string":
+		if c.String == nil {
+			return nil, nil, fmt.Errorf("%w: string converter missing configuration", ErrUnsupported)
+		}
+		if c.String.Encoding != "ascii" && c.String.Encoding != "utf-8" {
+			return nil, nil, fmt.Errorf("%w: string encoding %q", ErrUnsupported, c.String.Encoding)
+		}
 		// Without a length prefix the text ends at the first NUL, whether the
 		// definition declares a terminator or not: devices pad fixed fields
 		// with NUL bytes and the official SDK drops them.
@@ -165,6 +209,9 @@ func (c ByteConverter) decode(data []byte) (any, []byte, error) {
 		}
 		return object, rest, nil
 	case "list":
+		if c.List == nil {
+			return nil, nil, fmt.Errorf("%w: list converter missing configuration", ErrUnsupported)
+		}
 		rest := data
 		count := -1
 		switch {
@@ -174,6 +221,9 @@ func (c ByteConverter) decode(data []byte) (any, []byte, error) {
 			}
 			count, rest = int(rest[0]), rest[1:]
 		case c.List.FixedLength != nil:
+			if *c.List.FixedLength < 0 {
+				return nil, nil, fmt.Errorf("%w: negative fixed list length %d", ErrUnsupported, *c.List.FixedLength)
+			}
 			count = *c.List.FixedLength
 		}
 		items := make([]any, 0)
@@ -196,6 +246,9 @@ func (c ByteConverter) decode(data []byte) (any, []byte, error) {
 		}
 		return items, rest, nil
 	case "skip":
+		if c.Skip < 1 {
+			return nil, nil, fmt.Errorf("%w: invalid skip %d", ErrUnsupported, c.Skip)
+		}
 		if len(data) < c.Skip {
 			return nil, nil, fmt.Errorf("%w: cannot skip %d of %d bytes", ErrValue, c.Skip, len(data))
 		}
@@ -208,11 +261,17 @@ func (c ByteConverter) decode(data []byte) (any, []byte, error) {
 func (c ByteConverter) encode(value any) ([]byte, error) {
 	switch c.Kind {
 	case "number":
+		if c.Number == nil || c.Number.SizeByte < 1 || c.Number.SizeByte > 8 {
+			return nil, fmt.Errorf("%w: invalid number converter", ErrUnsupported)
+		}
 		number, ok := asInt(value)
 		if !ok {
 			return nil, fmt.Errorf("%w: %v is not a number", ErrValue, value)
 		}
 		size := c.Number.SizeByte
+		if !fitsNumber(number, size, c.Number.Signed) {
+			return nil, fmt.Errorf("%w: %d does not fit in %d-byte number", ErrValue, number, size)
+		}
 		out := make([]byte, size)
 		raw := uint64(number)
 		for i := 0; i < size; i++ {
@@ -224,9 +283,25 @@ func (c ByteConverter) encode(value any) ([]byte, error) {
 		}
 		return out, nil
 	case "string":
+		if c.String == nil {
+			return nil, fmt.Errorf("%w: string converter missing configuration", ErrUnsupported)
+		}
+		if c.String.Encoding != "ascii" && c.String.Encoding != "utf-8" {
+			return nil, fmt.Errorf("%w: string encoding %q", ErrUnsupported, c.String.Encoding)
+		}
 		text, ok := value.(string)
 		if !ok {
 			return nil, fmt.Errorf("%w: %v is not a string", ErrValue, value)
+		}
+		if !utf8.ValidString(text) || strings.ContainsRune(text, 0) {
+			return nil, fmt.Errorf("%w: string contains invalid UTF-8 or NUL byte", ErrValue)
+		}
+		if c.String.Encoding == "ascii" {
+			for i := 0; i < len(text); i++ {
+				if text[i] >= 0x80 {
+					return nil, fmt.Errorf("%w: string contains non-ASCII byte", ErrValue)
+				}
+			}
 		}
 		out := []byte(text)
 		if c.String.LengthPrefixed {
@@ -258,6 +333,9 @@ func (c ByteConverter) encode(value any) ([]byte, error) {
 		}
 		return out, nil
 	case "list":
+		if c.List == nil {
+			return nil, fmt.Errorf("%w: list converter missing configuration", ErrUnsupported)
+		}
 		items, ok := value.([]any)
 		if !ok {
 			return nil, fmt.Errorf("%w: %v is not a list", ErrValue, value)
@@ -288,8 +366,16 @@ type JSONConverter struct {
 	Constant  any
 	Scale     float64
 	Bitmask   *Bitmask
+	Join      *JoinConverter
 	MapList   []JSONConverter
 	MapFields map[string][]JSONConverter
+}
+
+// JoinConverter joins list elements into a string with Separator and optional
+// .NET-style Format ("" / "{0}" / "{0:X2}" / "{0:x2}").
+type JoinConverter struct {
+	Separator string
+	Format    string
 }
 
 // Translate maps names to device numbers. Direction is toValue (number to
@@ -313,6 +399,8 @@ type rawJSONConverter struct {
 	By        float64         `json:"by"`
 	Offset    int             `json:"offset"`
 	BitCount  int             `json:"bitCount"`
+	Separator string          `json:"separator"`
+	Format    string          `json:"format"`
 	Convert   json.RawMessage `json:"convert"`
 }
 
@@ -342,14 +430,17 @@ func (c *JSONConverter) UnmarshalJSON(data []byte) error {
 		c.Scale = raw.By
 	case "bitmaskExtract":
 		c.Bitmask = &Bitmask{Offset: raw.Offset, BitCount: raw.BitCount}
+	case "join":
+		c.Join = &JoinConverter{Separator: raw.Separator, Format: raw.Format}
 	case "map":
-		if len(raw.Convert) == 0 {
+		trimmed := bytes.TrimSpace(raw.Convert)
+		if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 			return errors.New("map converter without converters")
 		}
-		if raw.Convert[0] == '[' {
-			return json.Unmarshal(raw.Convert, &c.MapList)
+		if trimmed[0] == '[' {
+			return json.Unmarshal(trimmed, &c.MapList)
 		}
-		return json.Unmarshal(raw.Convert, &c.MapFields)
+		return json.Unmarshal(trimmed, &c.MapFields)
 	}
 	return nil
 }
@@ -357,15 +448,33 @@ func (c *JSONConverter) UnmarshalJSON(data []byte) error {
 func (c JSONConverter) supported() error {
 	switch c.Kind {
 	case "translate":
+		if c.Translate == nil {
+			return errors.New("translate converter missing configuration")
+		}
 		if c.Translate.Direction != "toValue" && c.Translate.Direction != "toInt" {
 			return fmt.Errorf("translate direction %q", c.Translate.Direction)
 		}
 	case "constant", "scale":
 	case "bitmaskExtract":
+		if c.Bitmask == nil {
+			return errors.New("bitmask converter missing configuration")
+		}
 		if c.Bitmask.BitCount < 1 || c.Bitmask.BitCount > 63 || c.Bitmask.Offset < 0 || c.Bitmask.Offset+c.Bitmask.BitCount > 64 {
 			return errors.New("bitmask out of range")
 		}
+	case "join":
+		if c.Join == nil {
+			return errors.New("join converter missing configuration")
+		}
+		switch c.Join.Format {
+		case "", "{0}", "{0:X2}", "{0:x2}":
+		default:
+			return fmt.Errorf("join format %q", c.Join.Format)
+		}
 	case "map":
+		if c.MapList == nil && c.MapFields == nil {
+			return errors.New("map converter without converters")
+		}
 		for _, converter := range c.MapList {
 			if err := converter.supported(); err != nil {
 				return err
@@ -390,6 +499,9 @@ func (c JSONConverter) apply(value any) (any, error) {
 	case "constant":
 		return cloneValue(c.Constant), nil
 	case "translate":
+		if c.Translate == nil {
+			return nil, fmt.Errorf("%w: translate converter missing configuration", ErrUnsupported)
+		}
 		return c.Translate.apply(value)
 	case "scale":
 		number, ok := asFloat(value)
@@ -398,12 +510,45 @@ func (c JSONConverter) apply(value any) (any, error) {
 		}
 		return number * c.Scale, nil
 	case "bitmaskExtract":
+		if c.Bitmask == nil {
+			return nil, fmt.Errorf("%w: bitmask converter missing configuration", ErrUnsupported)
+		}
 		number, ok := asInt(value)
 		if !ok {
 			return nil, fmt.Errorf("%w: cannot extract bits from %v", ErrValue, value)
 		}
 		mask := int64(1)<<c.Bitmask.BitCount - 1
 		return (number >> c.Bitmask.Offset) & mask, nil
+	case "join":
+		if c.Join == nil {
+			return nil, fmt.Errorf("%w: join converter missing configuration", ErrUnsupported)
+		}
+		items, ok := value.([]any)
+		if !ok {
+			return nil, fmt.Errorf("%w: join expects list, got %T", ErrValue, value)
+		}
+		parts := make([]string, len(items))
+		for i, item := range items {
+			switch c.Join.Format {
+			case "", "{0}":
+				parts[i] = fmt.Sprint(item)
+			case "{0:X2}":
+				n, ok := asInt(item)
+				if !ok {
+					return nil, fmt.Errorf("%w: join {0:X2} expects integer, got %T", ErrValue, item)
+				}
+				parts[i] = fmt.Sprintf("%02X", uint64(n))
+			case "{0:x2}":
+				n, ok := asInt(item)
+				if !ok {
+					return nil, fmt.Errorf("%w: join {0:x2} expects integer, got %T", ErrValue, item)
+				}
+				parts[i] = fmt.Sprintf("%02x", uint64(n))
+			default:
+				return nil, fmt.Errorf("%w: join format %q", ErrUnsupported, c.Join.Format)
+			}
+		}
+		return strings.Join(parts, c.Join.Separator), nil
 	case "map":
 		// The list form converts every element; the field form converts the
 		// named members of an object, or of every object in a list.
@@ -568,6 +713,26 @@ func asFloat(value any) (float64, bool) {
 		return v, true
 	}
 	return 0, false
+}
+
+func fitsNumber(value int64, size int, signed bool) bool {
+	if size < 1 || size > 8 {
+		return false
+	}
+	if signed {
+		if size == 8 {
+			return true
+		}
+		limit := int64(1) << (8*size - 1)
+		return value >= -limit && value < limit
+	}
+	if value < 0 {
+		return false
+	}
+	if size == 8 {
+		return true
+	}
+	return uint64(value) <= (uint64(1)<<(8*size))-1
 }
 
 // valuesEqual compares two values; numbers compare by value whatever their Go type.

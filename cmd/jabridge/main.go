@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"strings"
 	"syscall"
@@ -62,6 +63,9 @@ func runApp() error {
 	if os.Args[1] == "sound" || os.Args[1] == "audio" {
 		return runSound(os.Args[2:])
 	}
+	if os.Args[1] == "busylight" {
+		return runBusylight(os.Args[2:])
+	}
 	if (os.Args[1] == "firmware" || os.Args[1] == "fw") && !firmwareCommandNeedsHardware(os.Args[2:]) {
 		return runFirmware(os.Args[2:])
 	}
@@ -107,6 +111,8 @@ func runApp() error {
 		err = runStatus()
 	case "battery":
 		err = runBattery()
+	case "clock":
+		err = runClock(os.Args[2:])
 	case "diagnose":
 		err = runDiagnose()
 	case "debug":
@@ -155,6 +161,8 @@ Usage:
   jabridge             open the terminal UI through the background service
   jabridge status      show connected USB devices
   jabridge battery     show headset battery from 0 to 100 percent
+  jabridge busylight   show or set headset busylight mode (auto, on, off)
+  jabridge clock       read or sync a base station clock
   jabridge diagnose    check USB and control-interface discovery
   jabridge debug       create a shareable device and service report
   jabridge history     show recent local actions and failures
@@ -348,19 +356,38 @@ func (j *jabraAPIBridge) GetFirmware() string {
 }
 
 func (j *jabraAPIBridge) GetFeatures() ipc.FeatureInfo {
-	var ff *featureFlags
-	if dev := deviceForID(0); dev != nil && dev.featureFlags != nil {
-		ff = dev.featureFlags
-	} else {
-		ff = &featureFlags{}
+	var merged featureFlags
+	merge := func(dev *jabra_DeviceInfo) {
+		if dev == nil || dev.featureFlags == nil {
+			return
+		}
+		ff := dev.featureFlags
+		merged.busyLight = merged.busyLight || ff.busyLight
+		merged.factoryReset = merged.factoryReset || ff.factoryReset
+		merged.pairingList = merged.pairingList || ff.pairingList
+		merged.remoteMMI = merged.remoteMMI || ff.remoteMMI
+		merged.musicEqualizer = merged.musicEqualizer || ff.musicEqualizer
+		merged.onHeadDetection = merged.onHeadDetection || ff.onHeadDetection
+	}
+	foundSelected := false
+	if headset, exists := selectedHeadsetSnapshot(); exists {
+		merge(headset)
+		foundSelected = true
+	}
+	if dongle, exists := selectedDongleSnapshot(); exists {
+		merge(dongle)
+		foundSelected = true
+	}
+	if !foundSelected {
+		merge(deviceForID(0))
 	}
 	return ipc.FeatureInfo{
-		BusyLight:    ff.busyLight,
-		FactoryReset: ff.factoryReset,
-		PairingList:  ff.pairingList,
-		RemoteMMI:    ff.remoteMMI,
-		MusicEQ:      ff.musicEqualizer,
-		OnHeadDetect: ff.onHeadDetection,
+		BusyLight:    merged.busyLight,
+		FactoryReset: merged.factoryReset,
+		PairingList:  merged.pairingList,
+		RemoteMMI:    merged.remoteMMI,
+		MusicEQ:      merged.musicEqualizer,
+		OnHeadDetect: merged.onHeadDetection,
 	}
 }
 
@@ -496,14 +523,18 @@ func (j *jabraAPIBridge) setSettingChecked(deviceName, key, value string, target
 	if _, _, err := applyDeviceSettingFromText(device, setting, value); err != nil {
 		return ipc.SettingInfo{}, err
 	}
-	refreshed := readSupportedDeviceSettings(refreshedSettingsDevice(device), scope)
+	refreshedDevice := refreshedSettingsDevice(device)
+	if setting.needsConfigMode() {
+		refreshedDevice = reconnectedSettingsDevice(device)
+	}
+	refreshed := readSupportedDeviceSettings(refreshedDevice, scope)
 	updated, exists := findDeviceSettingValue(refreshed, key)
 	if !exists {
 		return ipc.SettingInfo{}, fmt.Errorf("setting %s disappeared after update", key)
 	}
 	info := ipcSettingInfo(deviceName, updated)
-	info.Target = settingTarget(refreshedSettingsDevice(device))
-	info.Component = settingValuePart(device, updated)
+	info.Target = settingTarget(refreshedDevice)
+	info.Component = settingValuePart(refreshedDevice, updated)
 	return info, nil
 }
 
@@ -555,8 +586,17 @@ func ipcSettingInfo(deviceName string, setting deviceSettingValue) ipc.SettingIn
 			info.Choices = append(info.Choices, choice.Name)
 		}
 	} else if setting.Text != nil {
-		info.Kind, info.MaxBytes = "text", setting.Text.Definition.MaxBytes
+		def := setting.Text.Definition
+		info.Kind, info.MaxBytes = "text", def.MaxBytes
 		info.Choices = nil
+		if def.Numeric {
+			info.Numeric = true
+			if def.HasBounds && def.Min <= def.Max && def.Min >= math.MinInt && def.Max <= math.MaxInt {
+				info.HasBounds = true
+				info.Min = int(def.Min)
+				info.Max = int(def.Max)
+			}
+		}
 	}
 	return info
 }

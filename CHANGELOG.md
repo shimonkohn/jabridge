@@ -1,20 +1,237 @@
 # Changelog
 
-## Unreleased
+## 1.10.2 (2026-12-09)
 
-Settings that Jabra's device catalog lists but that have no hand-written row
-in Jabridge now appear in the settings list, read-only, read through Jabra's
-published property definitions (`@gnaudio/jabra-properties-definition`,
-Apache-2.0, embedded). On/off settings show as on/off rows, enumerations as
-choices limited to the catalog's values, and whole numbers as text; free text,
-structured values and anything that identifies the unit are never listed. The
-reads use only the device-info, status and configuration command classes plus
-the dongle computer-audio query; configuration mode, pairing, reset, file and
-firmware commands are never sent. The debug report marks those properties as
-covered and shows the value it read. Checked against the values Jabra's
-official SDK reads on the same hardware: 33 of 33 comparable values on an
-Evolve2 75 (`24db`, firmware 1.11.7) and 8 of 8 on a Link 390 (`2e51`,
-firmware 1.3.0); replay fixtures of those exchanges run in the test suite.
+Fix real hardware firmware updates for the Jabra Engage 75 Stereo MS
+(`0b0e:1113`) and the Jabra Evolve2 85 Charging Deskstand (`0b0e:c0df`),
+contributed by `@DigitalCyberSoft` (#80, #81, #82).
+
+Fix Engage 75 firmware updates on real hardware (#80, #82). Jabridge now runs
+the Engage 75 vendor update handshake, removes the wrong `5.7.1` minimum base
+version floor, and compares both base and headset versions before saying there
+is nothing to update. Extra protocol safety guards keep the 64 KB sector
+override on the base only, check USB serial identity after restart, tighten HP
+frame and ACK validation, guard sector ownership across nested flash areas, and
+add 11 new unit test suites.
+
+Fix Evolve2 85 Charging Deskstand firmware updates (#81). The Deskstand
+firmware `.hex` package contains a full flash image including the bootloader
+and trailing words outside the writable area. Jabridge now writes only the
+segments inside the loader's advertised area for the Evolve2 Deskstand
+(`0b0e:c0de`), refuses any segment that crosses an area boundary or overflows
+32 bit address space, keeps all other devices untouched, and adds 6 new unit
+test suites.
+
+## 1.10.1 (2026-12-09)
+
+Fix a false error message after USB firmware updates on CSR headsets like the
+Evolve2 85 (#79, contributed by `@DigitalCyberSoft`).
+
+When a headset reboots after a firmware update and Linux blocks access to the
+new USB hidraw node, Jabridge now keeps the real permission error and tells you
+to run `jabridge setup` and reconnect USB instead of falsely saying the device
+did not reboot or had no management interface.
+
+Save the commit state and USB attachment fingerprint right before sending the
+final commit command. If you fix USB permissions and run the same install
+command again, Jabridge checks the installed firmware version first. When the
+new firmware is already on the headset, it clears the recovery record and exits
+cleanly without flashing the headset a second time.
+
+## 1.10.0 (2026-12-09)
+
+Fix five firmware flashing protocol bugs, unlock full dynamic read and write
+settings across headsets, dongles, and cameras, make automatic busylight
+control work out of the box with broader PipeWire call detection, harden
+Evolve2 30 SE sound recovery, improve `jabridge debug`, and add hardware tested
+Link 370 `0b0e:245e` pairing support.
+
+Fix Sitel DECT firmware flashing blockers on Engage 75, Engage 75 SE, and
+Engage 65 (#62, #68) so normal mode no longer stops when the headset or display
+rejects optional identity queries, while keeping full 32 bit chip `DeviceId`
+and `.hex` verification in bootloader mode before any erase. Support direct
+bootloader flashing for Sitel DECT bases already in update mode, scope the
+`4096` to `65536` zero version sector override to the base (`address == 1`)
+only, accept truncated `0x400` length headset HP replies cleanly (including
+`op 1` trimming), and share one rolling FWU sequence counter (`1..255`) across
+all Sitel endpoints including `sitelSPI`. Fix Protocol 17 split image firmware
+staging on Evolve3 45 and Evolve3 65 where firmware and language tunepacks
+share partition `0` with distinct versions, expand Evolve3 voice language
+support to all 12 Protocol 17 USB IDs (`0x2549..0x2554`), and add missing
+Protocol 1, Protocol 4, and Protocol 18 USB IDs from `DeviceInfo.xml v2.1.1`
+along with matching `70-jabridge.rules` entries.
+
+Unlock dynamic read and write settings across all supported devices, including
+PanaCast 20 discovered camera properties (allowing Intelligent Zoom to be
+turned off via `runtimeZoomMode` and `zoomModeInConfigMode`, #69), all dongles
+(Link 370, 380, 390, and 400), non exact firmware profiles, configuration mode
+writes (`0x0d/0x11` through `0x0d/0x12` with reconnect and readback retry),
+two command camera defaults (`0x26/...` plus `0x13/0xa5`), string settings
+capped safely to GNP payload limits, wire bounded integers, Engage 75
+`reverse-stereo`, and multi mode `noise-cycle` choices. Keep live read before
+write and readback checks on every write, and keep destructive flash, factory
+reset, reboot, admin, PIN, certificate, network, calibration, `hidDevice`,
+`usbDeviceType`, and `communicationProtocol` writes blocked.
+
+Enable automatic busylight control out of the box without any experimental
+environment variable. Target the selected headset deterministically on its real
+GNP address (`0x04` over a dongle, `0x08` over USB, `0x01` on a dongle or base)
+using Jabra's `busyStatePresence` command (`0x12/0x08` `[busy, 0x01]`) with
+readback check and legacy `0x04/0x22` fallback. Sync `auto` mode immediately on
+mode changes, turn off an active busylight when the daemon stops, add
+`jabridge busylight [auto|on|off|status] [--json]` plus the **Busylight** TUI
+screen, and expand PipeWire call detection across `AppName`, `ProcessBinary`,
+and `NodeName` for `WEBRTC VoiceEngine`, Brave, Edge, Vivaldi, LibreWolf, Zen,
+Vesktop, Telegram, Mumble, Jitsi, and desk microphone plus Jabra playback calls.
+
+Add Link 370 (`0b0e:245e`) pairing list reads, Find headset search, fresh
+pairing, remembered device connect and disconnect, and hardware validated
+`auto-pairing` based on testing by `@tiagoslucas` (#77) with Evolve2 65 Flex
+and Evolve 75, while keeping forgetting remembered devices and factory reset
+off until tested.
+
+Harden Evolve2 30 SE PipeWire sound recovery (#44) with `LC_ALL=C` and
+`PIPEWIRE_DEBUG=0` on `pw-cli`, structured `stderr` error checks and `stdout`
+POD dispatch checks, `--channel-map MONO` with graceful `SIGTERM` capture stop,
+empty `node.name` stream guards, `20s` recovery and `5s` cleanup timeouts, and
+`SoundNode.Recoverable` TUI gating.
+
+Improve `jabridge debug` with the embedded `Property definitions: v14.8.0`
+header, dynamic `propdefs` profile mappings, `NOT COVERED` skip reasons,
+redaction of dynamic string values and IPv4/IPv6/mobile device fields, clean
+GNP NAK handling in the diagnostic failure breaker, dongle choice checks, and
+direct bootloader mode detection for Sitel DECT bases.
+
+## 1.9.1 (2026-12-09)
+
+Upgrade the terminal menu with a guided numeric setting editor, faster list
+navigation and filtering, audio recovery, and new operational screens.
+
+Add an integer numeric editor in the terminal menu for bounded catalog
+properties and direct numeric settings. Numeric fields display their valid
+range, step by `1` with `↑`/`↓` and by `5` with `Shift+↑`/`Shift+↓` or
+`PgUp`/`PgDn`, clamp at bounds, and validate inline before sending any write.
+Expose `numeric`, `has_bounds`, `min`, and `max` on `ipc.SettingInfo`, in
+`jabridge settings --json`, and in `jabridge settings` plain output, and carry
+them through IPC into the TUI editor and in place setting readback.
+
+Add live settings search with `/` (and `Esc` to clear) on both Dongle and
+device settings screens, plus `j`/`k`, `PgUp`/`PgDn`, `Home`, and `End`
+navigation across lists and instant in place updates after `settings.set` and
+base clock sync without forcing a full reload. Also fix multi dongle pairing
+list attachment to select the active dongle deterministically, cache
+`service.capabilities` per IPC session, show the device firmware version in
+settings headers, and protect the Dongle settings factory reset footer from
+list overlap.
+
+Add **Buttons**, **Diagnostics**, and **Check for app update** screens to the
+Home menu. **Buttons** shows detected HID media button sources and toggles
+`play-pause` music control through the background service. **Diagnostics**
+runs view only device checks and reports exact versus fallback catalog profile
+status and editability without writing to hardware. **Check for app update**
+runs the same verified release check and installer as `jabridge update` when
+self updates are enabled.
+
+Add **Recover audio** to the Sound controls screen for verified USB outputs,
+wired directly to the `sound.recover` IPC handler with a clear warning that the
+headset microphone opens briefly and captured audio is discarded. Refine Sound
+volume editing with `1%` (`↑`/`↓`) and `5%` (`Shift+↑`/`Shift+↓`, `PgUp`/`PgDn`,
+`+`/`-`) steps, and show accurate device kind and DECT base labels
+(`Speakerphone`, `Camera`, `Base`, `Through base`) across the header, Home
+menu, settings screens, and Switch device screen.
+
+## 1.9.0 (2026-12-09)
+
+Make catalog settings loaded from Jabra's published property definitions
+(`internal/propdefs`) safely editable when your device matches an exact
+firmware profile in Jabra's model catalog, covering 183 self bounded scalar
+properties plus 14 catalog bounded integer properties. Every write verifies
+exact firmware, reads the current register first, runs any required read modify
+write bitmask patch, sends a single atomic GNP write on configuration class
+`0x13` or video class `0x26`, checks the ACK, immediately reads back and
+compares the value, and logs staged write evidence in local history. Config
+mode, firmware, reset, pairing, admin, network, sensitive, and unvalidated
+dongle writes stay strictly blocked. Also extends the unified dynamic engine
+across multi chip GNP addresses `1` through `4` (bases, cameras, controllers,
+and docked headsets) and adds a safe view only 8 property discovery probe for
+USB Jabra cameras whose public catalog is empty, such as the PanaCast 20 (#69).
+
+Add `jabridge clock` and `jabridge clock sync` (with `--json` support,
+`device.clock` and `device.sync_clock` IPC methods, a **Base clock** sync row
+in the TUI Headset settings screen, bash completion, and a view only diagnostic
+probe) for Engage 75 and Engage 75 SE bases (#67). Clock sync probes address
+`3` then address `1` with read only GNP `0x12/0x0b` before writing your
+computer's local time to the verified address and immediately reading back to
+confirm the clock within 5 seconds. Automatic sync on connect stays off by
+default.
+
+Enable Link 390 USB ID `0b0e:2e56` pairing list reads, dual mode search, and
+fresh headset pairing by default without the old service start environment
+variable after `@jumpingmushroom` reported successful pairing with an Evolve2
+85 on `1.8.0` (#59). Remembered device changes, dongle settings writes, and
+factory reset remain off, and `0b0e:2e50` and `0b0e:2e51` remain off.
+
+Harden Engage 75 and Sitel DECT update checks (#62, #74). Accept 20 byte Sitel
+device info replies carrying a 3 byte version triplet (such as `5.19.3` on
+Engage 75 SE headsets at address `10`) without rewriting the reported `4096`
+byte sector size, and show that version in `jabridge debug --dect-image-info`.
+Raise DECT mode switch settle (`1s`), poll timeout (`3s`, above the `2s` link
+ACK timer), and total window (`30s`) while retrying transient NAK replies
+without resending `op=5`. Move live base loader continuity checks to stage
+boundaries (`10s` probe) instead of per packet validation, add bounded settle
+and polling when verifying headset return to Main mode, and add bounded
+readiness retries for final runtime verification. Normal release builds still
+keep Engage 75 firmware installation disabled.
+
+Record `@njsecuro`'s Jabridge 1.8.0 Engage 75 SE hardware test results in
+`docs/HARDWARE_TESTING.md` (#71).
+
+## 1.8.0 (2026-12-06)
+
+Fix Engage 75 and Engage 75 SE DECT base discovery, catalog matching, and
+wireless headset reads (#71). Direct USB discovery now checks base address `1`
+before display address `3`, looks up the `01-` headset catalog variant from the
+docked or wireless headset (with a single variant fallback when undocked),
+allows DECT bases as parents for wireless headset (`1149`) reads with extra
+event skipping and longer address `4` timeouts, splits `smart-ringer` so
+`baseSmartRingerEnabled` routes to base address `1` while `smartRingerEnabled`
+stays on address `3`, and adds a view only `reverse-stereo` row at address `4`.
+Also cleans up small items from #70 so Engage 50 II controller rows do not hide
+line `0` ring settings, duplicate `AUDIO_BANDWIDTH` labels get clear names, and
+property lookups guard nil comparisons and strict numeric parsing. These
+changes have unit and replay tests; physical testing on Engage 75 SE hardware
+is still needed.
+
+Extend safe DECT component checks in `jabridge debug` and
+`jabridge debug --dect-image-info` beyond Engage 75 (`1113`) to all recognized
+Sitel DECT bases, including Engage 65 (`1123`) and Engage 75 SE (`1142`)
+(#62, #68). Fix the Sitel mode switch polling loop so an idle timeout on an
+early poll does not close the link or block the rest of the switch window,
+retry the first handshake check without resending the mode switch command,
+accept updated headset product IDs at address `10` after flashing, and report
+the exact stage, phase, address, and opcode if a switch or transfer fails. The
+Engage 75 update preview flow stays turned off in normal release builds.
+
+Add an opt in pairing preview for Link 390 USB ID `0b0e:2e56` (#59), turned off
+by default. Starting the daemon with
+`JABRIDGE_ENABLE_LINK390_2E56_SEARCH_CONNECT=I_ACCEPT_UNTESTED_PAIRING` turns
+on view only pairing list reads and fresh headset search and connect tied to
+the original USB port; disconnect, forget, dongle settings writes, and factory
+reset stay off. Normal runs stay unchanged while physical testing on `2e56`
+hardware is still pending.
+
+Settings that Jabra's device catalog lists without a custom row in Jabridge now
+appear in the settings list as view only, read through Jabra's published
+property definitions (`@gnaudio/jabra-properties-definition`, Apache 2.0,
+embedded) (#70). Switches show as on or off rows, lists show only the catalog's
+named choices, and whole numbers show as text; free text, structured values,
+and anything that identifies the unit are never listed. Reads only ask the
+device for info, status, and settings values plus the dongle computer audio
+query; setup mode, pairing, reset, file, and firmware commands are never sent.
+The debug report marks these properties as covered and shows the value it read.
+Checked against Jabra's official SDK on real hardware: 33 of 33 matching values
+on an Evolve2 75 (`24db`, firmware `1.11.7`) and 8 of 8 on a Link 390 (`2e51`,
+firmware `1.3.0`), with replay tests in the test suite.
 
 ## 1.7.1 — 2026-11-12
 

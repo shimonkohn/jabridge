@@ -399,3 +399,126 @@ func TestMultipleRequests(t *testing.T) {
 		t.Fatal("multiple requests should both succeed")
 	}
 }
+
+func TestSettingInfoNumericMetadataJSONCompatibility(t *testing.T) {
+	// Non-numeric settings must omit all numeric fields for backwards compatibility.
+	plain := SettingInfo{
+		Device:   "headset",
+		Key:      "headset-name",
+		Label:    "Headset name",
+		Value:    "Desk",
+		Editable: true,
+		Kind:     "text",
+		MaxBytes: 32,
+	}
+	plainRaw, err := json.Marshal(plain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var plainMap map[string]any
+	if err := json.Unmarshal(plainRaw, &plainMap); err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []string{"numeric", "hasBounds", "min", "max"} {
+		if _, exists := plainMap[field]; exists {
+			t.Fatalf("plain setting unexpectedly encoded %q: %s", field, plainRaw)
+		}
+	}
+
+	// Bounded numeric settings round-trip cleanly, including zero bounds and negative bounds.
+	for _, want := range []SettingInfo{
+		{Device: "headset", Key: "ringer-volume", Label: "Ringer volume", Value: "2", Editable: true, Kind: "text", MaxBytes: 12, Numeric: true, HasBounds: true, Min: 0, Max: 3},
+		{Device: "headset", Key: "sidetone-gain", Label: "Sidetone gain", Value: "-2", Editable: true, Kind: "text", MaxBytes: 12, Numeric: true, HasBounds: true, Min: -6, Max: 6},
+		{Device: "headset", Key: "current-language", Label: "Current language", Value: "1033", Editable: false, Kind: "text", MaxBytes: 12, Numeric: true},
+	} {
+		data, err := json.Marshal(want)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got SettingInfo
+		if err := json.Unmarshal(data, &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Numeric != want.Numeric || got.HasBounds != want.HasBounds || got.Min != want.Min || got.Max != want.Max {
+			t.Fatalf("round-trip mismatch for %s: got %+v, want %+v (json: %s)", want.Key, got, want, data)
+		}
+	}
+
+	// Legacy payloads lacking numeric fields decode cleanly with zero defaults.
+	var legacy SettingInfo
+	if err := json.Unmarshal([]byte(`{"device":"headset","key":"name","label":"Name","value":"Old","editable":true,"kind":"text","maxBytes":16}`), &legacy); err != nil {
+		t.Fatal(err)
+	}
+	if legacy.Numeric || legacy.HasBounds || legacy.Min != 0 || legacy.Max != 0 {
+		t.Fatalf("legacy payload decoded unexpected numeric metadata: %+v", legacy)
+	}
+}
+
+type richBusylightAPI struct {
+	mockAPI
+	status BusylightStatus
+}
+
+func (a *richBusylightAPI) SetBusylightMode(mode string) error {
+	a.status.Mode = mode
+	a.status.Active = mode == "on" || (mode == "auto" && a.status.InCall)
+	a.status.On = a.status.Active
+	return nil
+}
+
+func (a *richBusylightAPI) GetBusylightMode() string { return a.status.Mode }
+
+func (a *richBusylightAPI) GetBusylightStatus() BusylightStatus { return a.status }
+
+func TestBusylightIPCReturnsLiveStatusAndKeepsModeCompatibility(t *testing.T) {
+	// Legacy API without BusylightStatusAPI still returns {"mode": ...}.
+	legacyResp := dispatch(Request{JSONRPC: "2.0", ID: json.RawMessage(`1`), Method: "device.busylight"}, &mockAPI{})
+	if legacyResp.Error != nil {
+		t.Fatalf("legacy device.busylight error: %+v", legacyResp.Error)
+	}
+	rawLegacy, err := json.Marshal(legacyResp.Result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var legacyMap map[string]any
+	if err := json.Unmarshal(rawLegacy, &legacyMap); err != nil {
+		t.Fatal(err)
+	}
+	if legacyMap["mode"] != "auto" {
+		t.Fatalf("legacy mode = %v, want auto", legacyMap["mode"])
+	}
+
+	// Rich BusylightStatusAPI exposes mode, active, on, inCall, app.
+	rich := &richBusylightAPI{status: BusylightStatus{Mode: "auto", Active: true, On: true, InCall: true, App: "Telegram Desktop"}}
+	resp := dispatch(Request{JSONRPC: "2.0", ID: json.RawMessage(`2`), Method: "device.busylight"}, rich)
+	if resp.Error != nil {
+		t.Fatalf("rich device.busylight read error: %+v", resp.Error)
+	}
+	raw, err := json.Marshal(resp.Result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got BusylightStatus
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Mode != "auto" || !got.Active || !got.On || !got.InCall || got.App != "Telegram Desktop" {
+		t.Fatalf("rich read = %+v (json %s)", got, raw)
+	}
+
+	setResp := dispatch(Request{JSONRPC: "2.0", ID: json.RawMessage(`3`), Method: "device.busylight", Params: json.RawMessage(`{"mode":"off"}`)}, rich)
+	if setResp.Error != nil {
+		t.Fatalf("rich device.busylight set error: %+v", setResp.Error)
+	}
+	rawSet, err := json.Marshal(setResp.Result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var setGot BusylightStatus
+	if err := json.Unmarshal(rawSet, &setGot); err != nil {
+		t.Fatal(err)
+	}
+	if setGot.Mode != "off" || setGot.Active || setGot.On || !setGot.InCall {
+		t.Fatalf("rich set = %+v (json %s)", setGot, rawSet)
+	}
+}

@@ -13,6 +13,7 @@ import (
 
 	"github.com/Watchdog0x/jabridge/daemon/ipc"
 	"github.com/Watchdog0x/jabridge/internal/buildinfo"
+	firmwaretool "github.com/Watchdog0x/jabridge/internal/firmware"
 )
 
 // Use the existing service without stopping it or changing its selected
@@ -22,9 +23,19 @@ func tryServiceCLI(args []string) (bool, error) {
 		return false, nil
 	}
 	switch args[0] {
-	case "status", "battery", "settings", "diagnose", "model":
+	case "status", "battery", "clock", "settings", "diagnose", "model":
 	default:
 		return false, nil
+	}
+	if args[0] == "clock" {
+		cmd, err := parseClockArgs(args[1:])
+		if err != nil {
+			return true, err
+		}
+		if cmd.Help {
+			printClockUsage()
+			return true, nil
+		}
 	}
 	if args[0] == "settings" && len(args) == 2 && (args[1] == "--help" || args[1] == "-h" || args[1] == "help") {
 		printSettingsUsage()
@@ -78,6 +89,9 @@ func runServiceCLI(client *ipc.Client, args []string, out *bytes.Buffer) error {
 			fmt.Fprintln(out, notice)
 		}
 		return nil
+	}
+	if args[0] == "clock" {
+		return runServiceClockCLI(client, ctx, args[1:], out)
 	}
 	if len(args) > 1 && (args[0] != "settings" || len(args) != 2 || args[1] != "list") {
 		return fmt.Errorf("invalid arguments; run jabridge --help")
@@ -178,6 +192,12 @@ func runServiceCLI(client *ipc.Client, args []string, out *bytes.Buffer) error {
 				fmt.Fprintf(out, "  %s.%s = %s (%s", prefix, s.Key, s.Value, mode)
 				if len(s.Choices) > 0 {
 					fmt.Fprintf(out, "; choices: %s", strings.Join(s.Choices, ", "))
+				} else if s.Numeric {
+					if s.HasBounds {
+						fmt.Fprintf(out, "; integer %d..%d", s.Min, s.Max)
+					} else {
+						fmt.Fprint(out, "; integer")
+					}
 				}
 				fmt.Fprintln(out, ")")
 				if s.Group != "" {
@@ -209,7 +229,16 @@ func runServiceCLI(client *ipc.Client, args []string, out *bytes.Buffer) error {
 	case "model":
 		for _, d := range devices {
 			fmt.Fprintf(out, "%s (0b0e:%04x)\n", d.Name, d.PID)
-			capabilities, err := deviceModelClient.Lookup(ctx, d.PID, d.Variant, d.Firmware)
+			variant := catalogVariantForDevice(d.PID, d.Variant)
+			if variant == "" && d.Connection == "usb" && firmwaretool.IsEngageDECTBase(d.PID) {
+				for _, child := range devices {
+					if child.Connection == "dongle" && child.ParentID == d.ID && strings.HasPrefix(strings.ToUpper(child.Variant), "01-") {
+						variant = child.Variant
+						break
+					}
+				}
+			}
+			capabilities, err := deviceModelClient.Lookup(ctx, d.PID, variant, d.Firmware)
 			if err != nil {
 				fmt.Fprintln(out, "  Catalog unavailable:", err)
 				continue

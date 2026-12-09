@@ -151,14 +151,20 @@ func Run(ctx context.Context, cfg Config, pollFunc func(context.Context), api ip
 	}
 	if !cfg.DisablePipeWire {
 		inCall := false
+		callApp := ""
 		d.sound = pipewire.NewSoundController(cfg.SoundBackend, func(state pipewire.SoundState) { d.events.Publish("sound.changed", state) }, func(snapshot *pipewire.Snapshot) {
 			d.musicQuietUntil.Store(0)
 			if microphoneQuiet(snapshot) {
 				d.musicQuietUntil.Store(time.Now().Add(3 * time.Second).UnixNano())
 			}
 			state := pipewire.DetectCall(snapshot)
-			if state.InCall != inCall {
+			nextApp := ""
+			if state.InCall {
+				nextApp = state.AppName
+			}
+			if state.InCall != inCall || nextApp != callApp {
 				inCall = state.InCall
+				callApp = nextApp
 				d.busylight.OnCallStateChange(state)
 			}
 		})
@@ -221,6 +227,9 @@ func (d *Daemon) Stop() {
 		}
 		if d.buttonsDone != nil {
 			<-d.buttonsDone
+		}
+		if d.busylight != nil {
+			d.busylight.Shutdown()
 		}
 
 		_ = os.Remove(d.cfg.SocketPath)
@@ -465,6 +474,13 @@ func (a *busylightAPI) GetBusylightMode() string {
 	return a.ctrl.Mode().String()
 }
 
+func (a *busylightAPI) GetBusylightStatus() ipc.BusylightStatus {
+	if a.ctrl == nil {
+		return ipc.BusylightStatus{Mode: "off"}
+	}
+	return a.ctrl.Status()
+}
+
 // checkExistingPID checks if another daemon instance is already running.
 func checkExistingPID(pidPath string) error {
 	info, err := os.Lstat(pidPath)
@@ -583,4 +599,20 @@ func (a *busylightAPI) DECTImageInfo(ctx context.Context, id uint16) ([]ipc.Diag
 		return nil, errors.New("DECT runtime image check unavailable")
 	}
 	return diagnostics.DECTImageInfo(ctx, id)
+}
+
+func (a *busylightAPI) GetDeviceClock(id *uint16) (ipc.ClockInfo, error) {
+	clock, ok := a.API.(ipc.ClockAPI)
+	if !ok {
+		return ipc.ClockInfo{}, errors.New("device clock reads are unavailable")
+	}
+	return clock.GetDeviceClock(id)
+}
+
+func (a *busylightAPI) SyncDeviceClock(id *uint16) (ipc.ClockSyncResult, error) {
+	clock, ok := a.API.(ipc.ClockAPI)
+	if !ok {
+		return ipc.ClockSyncResult{}, errors.New("device clock sync is unavailable")
+	}
+	return clock.SyncDeviceClock(id)
 }

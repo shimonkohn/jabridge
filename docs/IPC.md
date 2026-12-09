@@ -94,6 +94,8 @@ The stream is not a complete history of every physical button press.
 | Available methods and events | `service.capabilities` |
 | Devices and current selection | `devices.list` |
 | Battery or installed firmware | `device.battery`, `device.firmware` |
+| Busylight mode and live call status | `device.busylight` |
+| Base station clock read and sync | `device.clock`, `device.sync_clock` |
 | Settings and allowed choices | `settings.list` |
 | Remembered devices | `bt.list` |
 | Speakers, microphones and sound | `sound.list` |
@@ -105,16 +107,18 @@ Use `bt.search.stop` to cancel. To connect a selected result, send its `index`
 and that same `session` to `bt.search.connect`. A previous search's token is
 rejected. Connecting is a user-requested device write; merely listing results
 does not pair anything. A timed-out scan is not reported as a successful empty
-search. Search support on other dongle models is not implied. Link 390 support
-covers USB ID `0b0e:2e57`. The unconfirmed `0b0e:2e56` list/search remain
-disabled. Link 380c `0b0e:24c9` list, Classic discovery and fresh search-connect
-are enabled by default since 1.6.1. `devices.list` includes the optional boolean
-`searchConnect` for the effective service permission. For `24c9`, the client
-requires this permission, including when connected to an older service; a false
-or missing value keeps pairing hidden. This field is a policy result, not a
-hardware-test claim. The service still checks every connect request, regardless
-of client flags. Fresh-pairing support does not enable
-remembered-device changes, dongle settings writes or reset for 24c9.
+search. Search support on other dongle models is not implied. Link 390 full
+pairing support covers USB ID `0b0e:2e57`. Link 390 `0b0e:2e56` list, dual mode
+search, and fresh pairing are enabled by default after a reported successful
+pairing (`docs/TEST_LINK390_2E56.md`). Link 380c `0b0e:24c9` list, Classic
+discovery, and fresh pairing are enabled by default since 1.6.1.
+`devices.list` includes the optional boolean `searchConnect` for the effective
+service permission. For `24c9` and `2e56`, the client requires this permission,
+including when connected to an older service; a false or missing value keeps
+pairing hidden. This field is a policy result, not a hardware test claim. The
+service still checks every connect request, regardless of client flags.
+Fresh pairing support does not enable remembered device changes, dongle
+settings writes, or reset for `24c9` or `2e56`.
 See [hardware testing](HARDWARE_TESTING.md#link-390-pairing-and-dongle-write-test).
 
 Events include `device.attached`, `device.detached`, `device.battery.update`,
@@ -141,7 +145,23 @@ too and refresh an editor when the device changes.
 For a settings editor, send the complete `target` and old value as `previous`
 from `settings.list` to `settings.set`, with `device`, `key` and the new `value`.
 The service can then reject an edit if the device or setting has changed.
-Do not invent targets or reuse stale ones.
+Do not invent targets or reuse stale ones. Catalog settings loaded through
+Jabra's published property definitions use the same `settings.list` and
+`settings.set` methods, becoming writable when the setting passes safety checks
+and answers a live read on exact or fallback firmware profiles.
+
+`device.busylight` reads the current busylight state when called without
+`mode`, or switches mode when `params` includes `"mode": "auto"|"on"|"off"`.
+It works out of the box without any experimental flag and returns `mode`,
+`active`, `on`, `inCall`, and optional `app`. Switching to `auto` immediately
+syncs the headset light to the active call state, and graceful daemon shutdown
+turns off a busylight left on by the service.
+
+`device.clock` reads the internal clock of a supported USB base station (such as
+Engage 75 or Engage 75 SE), accepting an optional numeric `id`. `device.sync_clock`
+verifies the answering address (`3` then `1`) with a read first, writes local
+computer time to that address, and reads back to confirm within 5 seconds. Check
+`service.capabilities` for `device.clock` and `device.sync_clock`.
 
 Sound changes take the complete `target` from `sound.list`. Use `sound.volume`
 with `percent` from 0 to 100; `sound.mute` with `mode` on, off or toggle;
@@ -210,22 +230,26 @@ dongle's own USB audio controls do not authorize this direct headset route.
 and `reason`. The state is `available`, `read-only` or `unavailable`. Available
 means the existing write checks allow editing; it does not promise physical
 validation of every choice. Sources distinguish `model-catalog`,
-`exact-firmware-profile`, `device-read` and `hardware-report`. Older clients can
+`exact-firmware-profile`, `device-read`, `hardware-report` and
+`property-definition`. Older clients can
 ignore this additive field. A successful current-value read is not proof that
 all values or combinations work. The same constrained choices apply to
 `settings.set`, the command line and the menu.
 
-Equalizer bands, noise button cycle and power saving are editable by default
-when the exact firmware profile, model data and current device reply match.
+Equalizer bands, noise button cycle, and power saving are editable by default
+when the model data and current device reply match, including multi mode noise
+cycle subsets of two or more modes on non qualified setups.
 `settings.list` reports `editable` and a reason when a control cannot change.
 Unknown structured codecs remain blocked by the service, including requests
 for the current value. Client flags cannot grant permission. `available`
 describes software support, not physical qualification of every choice.
 
-Link 390 `2e56` and `2e57`, variant `04-10`, firmware `3.2.0` may also expose
-`preferred-connection-mode` and `computer-audio` under `dongle`. They require
-exact model and device identities, use only listed values, and have no physical
-test report yet. Their support does not enable pairing or factory reset.
+Supported Link dongles (Link 370, Link 380, Link 390, and Link 400) expose their
+answering dongle settings under `dongle`, including `preferred-connection-mode`,
+`computer-audio`, `wireless-range`, `softphone-integration`, `headset-ringer`,
+and `bluetooth-radio`. Link 390 `2e56` and `2e57`, variant `04-10`, firmware
+`3.2.0` uses the verified Link 390 configuration flow. Their support does not
+enable pairing or factory reset.
 
 Link 390 configuration changes can restart the USB attachment. Allow 90 seconds
 for `settings.set` and `settings.list`. A successful configuration change returns
@@ -257,10 +281,11 @@ state before retrying an uncertain result; the current generation cannot be
 reset twice by the same service. `device.reset` keeps its existing Link 380
 confirmation and behavior.
 
-## Engage 75 component check
+## DECT component check
 
 `diagnostics.dect_components` accepts `{"id": 0}` for a registered, directly
-connected Engage 75 runtime base and returns `DiagnosticCheck[]` (`feature`,
+connected Sitel DECT runtime base (Engage 75/75 SE, Engage 65/65 SE, Engage 45
+SE, Pro 9450 and Pro 920/930) and returns `DiagnosticCheck[]` (`feature`,
 `state`, `detail`). It is advertised in `service.capabilities.reads`. The service
 wrapper forwards this optional interface. Unsupported IDs, dongles, wireless
 children and the bootloader are refused before management I/O.
@@ -293,12 +318,15 @@ result or cancellation. The deadline reaches device ownership and core reads.
 EOF or an unexpected extra request cancels the inspection. The service also
 caps the complete operation at 30 seconds. Legacy methods keep their existing
 connection behavior and request format.
-It is limited to a registered direct runtime USB `1113` base. Busy or stale
-requests send no extra device queries. It uses the same fresh binding and port
-ownership as the component check, with a 25-second service budget.
+It covers registered direct non-legacy Sitel DECT runtime bases (Engage 75/75
+SE, Engage 65/65 SE and Engage 45 SE; legacy Pro 9xx and boot PIDs are
+rejected). Busy or stale requests send no extra device queries. It uses the
+same fresh binding and port ownership as the component check, with a 25-second
+service budget.
 
-Only class 15/opcode 0, with no arguments, is sent once to each of addresses
-1, 10 and 3. The normal management connection is used; there are no mode changes,
+Only class 15/opcode 0, with no arguments, is sent once to each valid endpoint
+for the base profile (base `1` and headset `10`, plus display `3` on Engage
+75/75 SE). The normal management connection is used; there are no mode changes,
 HP setup, boot commands, target selection, flash or recovery writes. Results
 describe measured image information or unavailable/unrecognized replies. An
 image ID is not a runtime PID or update approval. No other method, installer

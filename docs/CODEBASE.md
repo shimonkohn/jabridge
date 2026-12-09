@@ -17,6 +17,7 @@ includes package-managed builds.
 | `daemon/pipewire` | Linux audio routing and volume |
 | `internal/firmware` | Firmware downloads, validation, transfer and recovery |
 | `internal/modelcatalog` | Jabra's published models, capabilities and releases |
+| `internal/propdefs` | Pinned read and safe write interpreter for Jabra's published property definitions |
 | `internal/selfupdate` | Signed updates to the Jabridge application |
 | `internal/history` | Private operation history used by debug reports |
 | `internal/buildinfo` | Application name and default version |
@@ -62,12 +63,16 @@ and `sitel_ota_install.go` checks both devices after the service handoff. Its
 wireless channel shares Sitel framing and CRC checks but has its own mode and
 recovery sequence.
 
-### Engage 75 component diagnostics
+### DECT component diagnostics
 
 `internal/firmware/sitel_dect_inspect.go` shares strict identity decoders with
-`sitel_dect_runtime.go`. An explicit component check uses only allowlisted
+`sitel_dect_runtime.go`. An explicit component check covers all published Sitel
+DECT runtime bases from `sitelDECTProfileForPID` (Engage 75/75 SE, Engage
+65/65 SE, Engage 45 SE, Pro 9450 and Pro 920/930), using only profile-allowlisted
 class-2 IDENT reads on a freshly bound attachment: base 1 (compatibility probe
-8), headset 10, display 3 and radio 2. The base probe and component identity
+8) and headset 10 on every base, USB controller 2 on Pro 920/930, display 3 and
+radio 2 on Engage 75/75 SE, and sound-prompt reads on non-legacy bases. Engage
+75 retains its exact 25-step sequence. The base probe and component identity
 are separate logical PID reads; failed steps are never resent. Each query has
 3 seconds and the whole inspection has 25 seconds. A timed-out component's
 remaining steps are skipped while independent components are still checked.
@@ -85,28 +90,33 @@ presentation only: the installer still refuses those replies.
 `daemon.busylightAPI`. `cmd/jabridge/dect_components.go` owns the service bridge
 and debug formatting. It drains existing management handles with the physical
 port gate, waits up to 5 seconds for ownership, and rejects stale registry
-instances or USB serials. `controlPortScopedPID` adds ownership for the existing
-Engage 75 runtime IDs; `scopedControlPID` retains its Link 390-only reset,
-settings and generation meaning. Known other ports remain independent;
-unresolved management parents are refused while an exclusive owner is active.
+instances or USB serials. `controlPortScopedPID` adds ownership for all Sitel
+DECT runtime bases supported by `DECTInspectionSupported`; `scopedControlPID`
+retains its Link 390-only reset, settings and generation meaning. Known other
+ports remain independent; unresolved management parents are refused while an
+exclusive owner is active.
 
 The debug client checks service version and capabilities before making the
 new request, with a separate 35-second timeout. Older services produce a
-NOT TESTED instruction, never a substitute request. Existing background and
-`diagnostics.device` query sequences are unchanged. Address-role labels make
-clear when the existing metadata came from the display controller. Moving
-primary discovery from the display to the base remains deferred: issue #62's
-physical reports show that the catalog variant belongs to the headset, not the
-base. A metadata change must not silently unlock setting writes.
+NOT TESTED instruction, never a substitute request. Address-role labels identify
+base, headset, display and radio endpoints. For Engage DECT runtime bases
+(`IsEngageDECTBase`), primary discovery prefers base address `1` (`{1, 8}`,
+never display controller `3`), resolves the catalog's `01-xx` headset variant
+from docked address `10` or wireless address `4` (falling back to unique
+single-variant PID lookup while keeping multi-variant PIDs safely ambiguous),
+and allows wireless child transport (`address 4`) through non-dongle DECT
+parents (`WirelessFirmwareParent`).
 
 The component report is evidence from one attempt. It neither authorizes
 installation nor changes any PID, boot-ID, serial, variant, region, downgrade,
 recovery or firmware-write guard. See [the candidate test](TEST_ENGAGE75.md).
 
 `debug --dect-image-info` additionally requests the optional
-`diagnostics.dect_image_info` method for the reported direct USB `1113` variant.
-`sitel_dect_info.go` permits only empty-payload class 15/opcode 0 reads at
-addresses 1, 10 and 3 through the bound normal management adapter. It never
+`diagnostics.dect_image_info` method for all non-legacy Sitel DECT runtime bases
+(Engage 75/75 SE, Engage 65/65 SE and Engage 45 SE; legacy Pro 9xx and boot PIDs
+are rejected). `sitel_dect_info.go` permits only empty-payload class 15/opcode 0
+reads at each profile's valid endpoints (base 1 and headset 10, plus display 3
+on Engage 75/75 SE) through the bound normal management adapter. It never
 opens the HP link, enters a bootloader, selects targets or creates recovery
 state. Each address gets one attempt, with 3-second queries and a 25-second
 total limit. The client shares the existing native-debug deadline. Ordinary
@@ -122,10 +132,20 @@ Replies use the existing strict 17/19-byte `decodeSitelInfo` parser, without
 changing installer parsing. Image IDs, modes and geometry are observations;
 expected image IDs are labelled separately. They are not runtime PIDs, and
 neither matches nor failures change the installer's original verdict. Support
-for this read is now measured on the reporter's firmware: the headset returns
-image `1116`, while the base and display reject it. This does not supply the
-display's image ID or qualify an update. Changed bindings
+for this read is measured on the Engage 75 `4.4.1` reporter's firmware: the
+headset returns image `1116`, while the base and display reject it. This does
+not supply the display's image ID or qualify an update. Changed bindings
 discard all image observations; errors and reports omit serials and raw bytes.
+
+During Sitel DECT bootloader preparation, child mode-switch polling waits for a
+brief settle delay after `op=5` and uses bounded per-poll `op=0` timeouts inside
+the 15-second readiness window without poisoning `sitelLink.ready` on clean idle
+read timeouts (mid-fragment timeouts, cancellations and transport errors still
+close the link). Sitel DECT installer and preview stages wrap request errors
+with phase, target/address and opcode context. Post-flash Engage 75 preview
+verification accepts upgraded headsets exposing their matching headset/archive
+PID on address `10` `0x11` while keeping display `0x11` and mismatched PIDs
+unresolved; `Engage75Compatibility` remains `"disabled"` in ordinary builds.
 
 `sitel_dect_image_barrier.go` separates Engage 75 FWU image identification from
 preparation. On an already-open, bound FWU connection, it reads only op0 for the
@@ -285,9 +305,9 @@ for the tested dongle and headset.
 `supportsExperimentalDongleWrites` keeps remembered-device writes separate
 from discovery and fresh pairing. `paired_devices.go` uses it for connect,
 disconnect and forget. Search-connect checks `pairingPolicy.SearchConnect`
-before stopping discovery or opening the management interface. The 24c9 policy
-grants fresh search-connect by default without granting remembered-device
-or settings writes. The [hardware report](HARDWARE_TESTING.md#link-390-pairing-and-dongle-write-test)
+before stopping discovery or opening the management interface. The 24c9 and 2e56
+policies grant fresh search connect by default without granting remembered
+device or settings writes. The [hardware report](HARDWARE_TESTING.md#link-390-pairing-and-dongle-write-test)
 lists the operations checked on Link 390.
 
 For the candidate `2e57` search flow, `internal/btsearch` has a separate
@@ -310,28 +330,34 @@ bounded local history. Frequent search-status polling stays excluded. History
 keeps the method, phase and classified error, not request parameters, addresses
 or search tokens.
 
-### Link 380c pairing
+### Link 380c and Link 390 2e56 pairing
 
-`pairing_policy.go` separates pairing-list/search access, fresh search-connect,
-remembered-device writes and bound transport from the search wire format.
-Link 380c 24c9 list, Classic discovery and fresh pairing are enabled by default
-after the successful pairing report in #58. The old service-start option is no
-longer read. `devices.list.searchConnect` advertises the effective permission
-to the terminal client. `dongleSearchConnectAllowed` uses that field when a
-backend is present and the policy table in direct mode. For 24c9, the UI never
+`pairing_policy.go` separates pairing list and search access, fresh search
+connect, remembered device writes, and bound transport from the search wire
+format. Link 380c `24c9` (Classic discovery, #58) and Link 390 `2e56` (dual mode
+discovery, #59) enable list reads, search, and fresh pairing by default after
+reported pairing tests. Their old service start preview options are no longer
+read. `devices.list.searchConnect` advertises the effective permission to the
+terminal client. `dongleSearchConnectAllowed` uses that field when a backend is
+present and the policy table in direct mode. For `24c9` and `2e56`, the UI never
 falls back to the static table when an older service omits the permission.
-Client environment variables never authorize service writes. Search start rechecks
-permission centrally in `queueSearchCommand`; stopping search is never gated. The service checks the policy before stopping
-search or opening the pairing path. Remembered-device, settings and reset
-gates stay separate and unchanged.
+Client environment variables never authorize service writes. Search start
+rechecks permission centrally in `queueSearchCommand`; stopping search is never
+gated. The service checks the policy before stopping search or opening the
+pairing path. Remembered device, settings, and reset gates stay separate and
+unchanged.
 
-This path uses the existing captured USB control binding with the legacy
-Classic start/stop masks. `PairLegacyBound` translates discovery flag 1 into
-Classic pairing namespace 0, sends one pair request after the session stops,
-and reuses the bounded confirmation loop. Binding a device never changes its
-wire masks. Acknowledgement alone is not success, writes are never replayed,
-and confirmation stays on the captured dongle and selected address. The tested
-24c7/24c8 path and Link 390 dual-mode flow retain their wire behavior.
+Link 380c `24c9` uses the captured USB control binding with the legacy Classic
+start and stop masks (`searchWireLegacy`): `PairLegacyBound` translates
+discovery flag 1 into Classic pairing namespace 0, sends one pair request after
+the session stops, and reuses the bounded confirmation loop. Link 390 `2e56`
+uses the captured USB control binding with the Link 390 dual mode flow
+(`searchWireDualMode`, `StartDualMode`, and `PairDualMode`), preserving Classic
+and LE types in the same bounded confirmation loop. Binding a device never
+changes its wire masks. Acknowledgement alone is not success, writes are never
+replayed, and confirmation stays on the captured dongle and selected address.
+The tested `24c7`/`24c8` path and Link 390 `2e57` dual mode flow retain their
+wire behavior.
 
 ### Experimental Link 390 firmware
 
@@ -413,13 +439,15 @@ report evidence separately. Bool, choice and text resolvers reuse their existing
 reads; they do not scan unknown commands or probe writes. IPC's optional
 `support` object carries the same evidence into the menu and clients. A current
 read proves that a control answered, not that every write works. Offline model
-data leaves existing safe read probes read-only. Existing dongle write gates,
-firmware guards, target identity and full readback remain required. There is no
-known universal device command that lists every setting and allowed value.
+data leaves uncatalogued headset choice probes view only so model specific value
+subsets (such as Speak 510 voice guidance) stay protected. Write leases, live
+read before write, target identity, and full readback remain required. There is
+no known universal device command that lists every setting and allowed value.
 
-The optional choice payload codec binds to an exact firmware profile before
-editing, encodes from a fresh read, and verifies the full readback. Ordinary
-single-byte choices retain their existing encoder and readback rules.
+The optional choice payload codec binds to model data before editing, encodes
+from a fresh read, and verifies the full readback (with extra firmware checks
+when an exact firmware profile is matched). Ordinary single byte choices retain
+their existing encoder and readback rules.
 
 `voice_language.go` reads the complete 16-bit voice-language ID as a read-only
 setting and links to the Firmware menu. It never sends a direct language write.
@@ -433,9 +461,11 @@ both can use partition zero with different versions. `csr_language_update.go`
 owns the new protocol-17 language-only policy: per-file version and LCID,
 every batch acknowledgement, commit, serial/permission/configuration exit,
 then fresh main-version, tunes-version, language and USB-generation checks.
-The old protocol-16/17 transfer policy remains unchanged. The new language path
-is limited to direct USB Evolve3 65 PID 2549/variant 01-A3 and an exact model
-profile with matching main firmware. It has a separate default-off preview opt-in.
+The old protocol 16 and 17 transfer policy now supports split image partition 0
+bucketing and distinct tunepack versions alongside main firmware. The direct USB
+voice language path covers all twelve Protocol 17 Evolve3 65 and Evolve3 45
+stereo and mono PIDs (`0x2549` through `0x2554`) with matching main firmware and
+keeps its separate default off preview opt in.
 
 Recovery saves the source attachment and target language/pack before transfer
 and before commit. Once a commit may have started, retry only reads and verifies;
@@ -443,10 +473,10 @@ it never erases, transfers or commits again. Normal firmware installation refuse
 a pending language update. The sealed archive, official release checksum,
 exclusive device lease and target binding remain required.
 
-The power-saving boolean uses the vendor's off sentinel: every byte except
-255 means on, while writes use 1 or 255. It requires an exact firmware profile
-with both boolean choices before editing, and reuses the bound headset-part
-transport and readback checks. Existing strict booleans keep their old decoder.
+The power saving boolean uses the vendor's off sentinel: every byte except 255
+means on, while writes use 1 or 255. It checks both boolean choices before
+editing, and reuses the bound headset part transport, write lease, live pre
+write read, and readback checks. Existing strict booleans keep their old decoder.
 
 `modelcatalog.Property` retains composite member paths, fixed values and
 editable members, plus special handling such as a required voice-language
@@ -458,9 +488,13 @@ IPC. Auto-sleep labels match Jabra Plus's 15-minute to 8-hour choices; catalog
 values still filter the supported raw bytes for each model. Bash completion
 mirrors these names, with regression tests for both settings and IPC commands.
 
-`settings.go` requires both write support and `validatedForDongle` for each
-dongle setting. Only auto-pairing is writable on the tested Link 390; its
-other settings remain read-only as described in the [test report](HARDWARE_TESTING.md#link-390-pairing-and-dongle-write-test).
+`settings.go` allows supported dongle settings across Link 370, Link 380, Link
+390, and Link 400 when the dongle answers live reads, while wrapping every write
+in the settings write lease, a live pre write read, and readback verification.
+Link 390 `2e56` and `2e57`, variant `04-10`, firmware `3.2.0` still routes its
+configuration mode writes through the exclusive port gate and verified
+configuration flow. Remembered pairing writes and factory reset keep their
+strict allowlists.
 
 ### Implemented setting writes
 
@@ -482,42 +516,50 @@ generation; it is not a measurement of hardware settling or persistence.
 Failure recovery refreshes only a verified physical attachment, otherwise the
 stale registry slot is invalidated. This engine alone exposes no setting writes.
 
-Link 390 `2e56` and `2e57`, variant `04-10`, firmware `3.2.0` also expose
-preferred connection mode (`13/FB`) and computer audio (`0D/0F`). Their scalar
-definitions require one-byte replies, a serial and attachment identity, and an
-exact matching live model. Only the catalog intersection is offered. Other
-dongles return before the extra catalog lookup; diagnostics apply the same
-identity and model exclusion before issuing these reads.
-These controls use the profiled held-handle firmware check, then one write
-and verified readback. They do not grant pairing, reset or other dongle writes.
-They have software coverage but no physical report.
+Supported Link dongles expose answering `preferred-connection-mode` (`13/FB`),
+`computer-audio` (`0D/0F`), `wireless-range`, `softphone-integration`,
+`headset-ringer`, and `bluetooth-radio` controls under `dongle`, plus eligible
+dynamic properties from `internal/propdefs`. Link 390 `2e56` and `2e57`,
+variant `04-10`, firmware `3.2.0` runs its verified configuration flow and
+exclusive port gate. Dongle setting writes do not grant pairing or factory reset.
 
-`setting_write_policy.go` permits the implemented noise-cycle and equalizer
+`internal/propdefs` embeds Jabra's published `properties.json`
+(`@gnaudio/jabra-properties-definition`, pinned by version and SHA-256) and
+interprets allowlisted read and safe write operations (`Eligible` and
+`WriteEligibleWithOptions` reject execute/event ops, destructive/reset/reboot,
+firmware, admin, network, HID/transport switch properties such as `hidDevice`,
+`usbDeviceType`, and `communicationProtocol`, sensitive identifiers, and
+disallowed GNP classes before sending traffic). `cmd/jabridge/definition_settings.go`
+surfaces eligible catalog properties as editable or read only rows without
+colliding with hand written settings.
+
+`setting_write_policy.go` permits the implemented noise cycle and equalizer
 codecs by default. Power saving also needs no environment option. Unknown
-structured codec types are refused before no-op handling, leases or transport;
-client flags cannot grant permission. `exactSettingProfile` requires the actual
-device firmware to be known as well as an exact catalog match. Model access,
-allowed values, target identity, route binding and full readback remain required.
+structured codec types are refused before no op handling, leases, or transport;
+client flags cannot grant permission. Non qualified noise cycle setups allow
+multi mode subsets of two or more supported modes, while qualified setups keep
+their verified subsets. Model access, allowed values, target identity, route
+binding, write lease, live pre write read, and full readback remain required.
 
 The bool and choice snapshot collectors accept a read function so tests can
 exercise production filtering and provenance with simulated replies. Normal
-callers use the existing device readers. Read-only rows explain the missing
-model or implementation without adjustment advice. A noise cycle with no
-different permitted choice does not offer an edit. Legacy scalar controls,
-dongle qualification and separate firmware options keep their existing gates.
+callers use the existing device readers. Read only rows explain the missing
+model or safety rule without adjustment advice. A noise cycle with no different
+permitted choice does not offer an edit. Pairing and factory reset options keep
+their existing gates.
 
-`pairingUIAllowed` uses the daemon's advertised 24c9 permission for client
-visibility; it never authorizes backend IO. Both low-level pairing reads and
-cached IPC lists use backend policy. Global pairing-mode commands also require
-the existing remembered-write allowlist. Link 390 2e56 list/search have no
-opt-in in this stable release; firmware testing is a separate permission.
+`pairingUIAllowed` uses the daemon's advertised `24c9` and `2e56` permission
+for client visibility; it never authorizes backend IO. Both low level pairing
+reads and cached IPC lists use backend policy. Global pairing mode commands also
+require the existing remembered write allowlist. Link 390 `2e50` and `2e51` stay
+outside the pairing allowlist; firmware testing is a separate permission.
 
 ### Factory reset
 
-Link 390 PID 2e56 list and search are disabled in 1.5.0.
-Its pairing, remembered-device and auto-pairing writes remain blocked until a
-volunteer confirms the reads. The preview UI hides those actions. Other
-Link 390 IDs and the Link 380 flow keep their existing gates.
+Link 390 PID `2e56` keeps remembered device, auto pairing, and factory reset
+writes blocked while enabling list reads, dual mode search, and fresh pairing by
+default. The remembered list UI stays read only. Other Link 390 IDs and the Link
+380 flow keep their existing gates.
 
 `supportsValidatedFactoryReset` remains the legacy Link 380-only gate for
 `device.reset`. Link 390 uses the separate `device.reset.bound` route only for
@@ -648,3 +690,64 @@ the first result.
 `scripts/test-engage75-wrapper.py` exercises this wrapper with fake commands
 and the checked archive as data; it does not access hardware. It does not install the app or
 change device-access rules. See `TEST_ENGAGE75.md` for the human test steps.
+
+### Dynamic property writes and camera controls
+
+`internal/propdefs` parses `write` operation lists (`gnpWrite`, `gnpRead`,
+`assign`, `assignIf`, `bitmaskInsert`), integer bounds (plus wire integer bounds
+when schema bounds are omitted), GNP payload capped string bounds, and explicit
+GNP addresses `1` to `4` across headsets, bases, controllers, and video devices,
+plus video control class `0x26`. `WriteEligibleWithOptions` restricts writes to
+non sensitive, non denied scalar definitions (blocking destructive, reset,
+reboot, firmware, admin, network, and HID/transport switches such as `hidDevice`,
+`usbDeviceType`, and `communicationProtocol`) targeting allowed write classes
+with matching read and write registers (plus the verified two command camera
+room default persist on `addr 2, 0x13/0xa5`). `cmd/jabridge/definition_settings.go`
+unlocks dynamic edits on both exact and fallback catalog matches, wrapping
+configuration mode properties in `0x0d/0x11` to `0x0d/0x12` with USB reconnect
+and reopened handle readback retries, verifying live read before write,
+acknowledgement, immediate readback equality, and staged local history evidence.
+Direct USB `Video` devices whose public catalog has zero properties run a
+deduplicated 21 property live camera probe in settings (editable with readback
+verification) and remain strictly read only in `DiagnoseDevice`, where clean GNP
+NAKs do not trip the 3 failure transport breaker and dynamic string values are
+redacted for privacy.
+
+### Base station clock sync
+
+`cmd/jabridge/clock.go` implements GNP class `0x12` op `0x0b` 7 byte local time
+encoding and decoding (`[sec, min, hour, dow(1..7), day, month, year-2000]`)
+with strict calendar and leap year validation (`2000` to `2099`). Capability
+gating targets direct USB Engage 75 and Engage 75 SE base PIDs or catalog
+`timeFormat`/`24HourFormat` properties. `syncBaseClock` probes address `3` then
+address `1` read only before sending any write, writes local computer time only
+to the verified address, verifies readback within 5 seconds plus weekday match,
+and logs staged write evidence. `daemon/ipc/clock.go` exposes `device.clock` and
+mutation serialized `device.sync_clock`, and `diagnoseBaseClock` adds a view
+only clock check in `DiagnoseDevice`. Automatic sync on attach stays off.
+
+### Busylight and PipeWire call detection
+
+`jabraBusylightSender.SetBusylight` in `cmd/jabridge/jabraApi.go` runs without
+any experimental environment variable and picks the active device
+deterministically (selected headset, then other headsets by device ID, then
+selected dongle, then other dongles by device ID). Wireless headsets route
+through their parent dongle or DECT base at GNP destination `4`, direct USB
+headsets use their discovered GNP destination or `8`, and dongles or DECT bases
+use `1`, opening `hidraw` through `openDeviceHidrawResult` so `link390ControlGate`
+ownership is respected without deadlocks. It sends Jabra `busyStatePresence`
+(`STATUS__BUSY_STATE`, class `0x12`, op `0x08`, payload `[busy, 0x01]`) first
+with live readback verification when supported, and falls back on NAK or timeout
+to legacy `0x04/0x22` on the resolved destination (plus `0x01` for wireless
+children), returning `ErrNotSupported` if unsupported.
+
+`daemon/busylight.go` stores the latest `pipewire.CallState` across mode
+changes so switching to `auto` syncs the light immediately, exposes `mode`,
+`active`, `on`, `inCall`, and optional `app` through `device.busylight`
+(`BusylightStatusAPI`), and turns off any active busylight during `Daemon.Stop`.
+`daemon/pipewire/meeting.go` inspects `media.role=Communication`,
+`application.name`, `application.process.binary`, and `node.name` across common
+browsers, WebRTC engines, and desktop calling apps, detecting both Jabra
+microphone capture and desk microphone calls paired with active call output on
+a Jabra sink while ignoring music or playback only streams. `cmd/jabridge/busylight_cli.go`
+and `cmd/jabridge/tui_busylight.go` provide the CLI and terminal menu controls.

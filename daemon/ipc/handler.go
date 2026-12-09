@@ -103,6 +103,10 @@ type SettingInfo struct {
 	RequiresRestart *bool           `json:"requiresRestart,omitempty"`
 	Kind            string          `json:"kind,omitempty"`
 	MaxBytes        int             `json:"maxBytes,omitempty"`
+	Numeric         bool            `json:"numeric,omitempty"`
+	HasBounds       bool            `json:"hasBounds,omitempty"`
+	Min             int             `json:"min,omitempty"`
+	Max             int             `json:"max,omitempty"`
 	Target          *SettingTarget  `json:"target,omitempty"`
 	MayRestart      bool            `json:"mayRestart,omitempty"`
 	Component       string          `json:"component,omitempty"`
@@ -135,6 +139,19 @@ type DECTComponentAPI interface {
 
 type DECTImageInfoAPI interface {
 	DECTImageInfo(ctx context.Context, id uint16) ([]DiagnosticCheck, error)
+}
+
+// BusylightStatus reports the busylight mode, active LED state, and live call state.
+type BusylightStatus struct {
+	Mode   string `json:"mode"`
+	Active bool   `json:"active"`
+	On     bool   `json:"on"`
+	InCall bool   `json:"inCall"`
+	App    string `json:"app,omitempty"`
+}
+
+type BusylightStatusAPI interface {
+	GetBusylightStatus() BusylightStatus
 }
 
 // API is the interface the handler calls to interact with the device layer.
@@ -338,7 +355,7 @@ func dispatchContext(ctx context.Context, req Request, api API) (response Respon
 	// Serialize entire mutation/read-back transactions across clients. The
 	// transport lock alone only protects one packet exchange at a time.
 	switch req.Method {
-	case "device.volume", "device.volume.get", "device.volume.info", "settings.set", "device.select", "device.reset", "device.reset.bound", "device.busylight", "bt.connect", "bt.disconnect", "bt.forget", "bt.pair", "bt.autopair", "bt.search", "bt.search.stop", "bt.search.connect":
+	case "device.volume", "device.volume.get", "device.volume.info", "device.sync_clock", "settings.set", "device.select", "device.reset", "device.reset.bound", "device.busylight", "bt.connect", "bt.disconnect", "bt.forget", "bt.pair", "bt.autopair", "bt.search", "bt.search.stop", "bt.search.connect":
 		mutationMu.Lock()
 		defer mutationMu.Unlock()
 	}
@@ -382,6 +399,10 @@ func dispatchContext(ctx context.Context, req Request, api API) (response Respon
 		return dispatchHeadsetVolume(req, api)
 	case "device.volume.get", "device.volume.info":
 		return dispatchHeadsetVolumeRead(req, api)
+	case "device.clock":
+		return dispatchClockRead(req, api)
+	case "device.sync_clock":
+		return dispatchClockSync(req, api)
 	case "history.status":
 		return SuccessResponse(req.ID, history.LiveStatus())
 	case "diagnostics.dect_components":
@@ -638,7 +659,13 @@ func dispatchContext(ctx context.Context, req Request, api API) (response Respon
 			if err := api.SetBusylightMode(params.Mode); err != nil {
 				return ErrorResponse(req.ID, ErrCodeInternal, err.Error())
 			}
+			if statusAPI, ok := api.(BusylightStatusAPI); ok {
+				return SuccessResponse(req.ID, statusAPI.GetBusylightStatus())
+			}
 			return SuccessResponse(req.ID, map[string]string{"mode": params.Mode})
+		}
+		if statusAPI, ok := api.(BusylightStatusAPI); ok {
+			return SuccessResponse(req.ID, statusAPI.GetBusylightStatus())
 		}
 		return SuccessResponse(req.ID, map[string]string{"mode": api.GetBusylightMode()})
 
